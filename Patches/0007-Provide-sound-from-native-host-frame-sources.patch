@@ -1,0 +1,460 @@
+Subject: Provide Sound from native Host-Frame-Sources
+
+Let a native Host-Frame-Source carry one Audio-Stream beside its Pictures, as
+the Web-App does. The Description of the Launcher names the Stream, and the
+new Method sound answers Sample-Ranges of it at its own Rate, as signed 16-Bit
+little-endian interleaved Samples. Sample 0 starts with the first Picture.
+
+The Mixer reads Sound on the Audio-Thread, where a Request to the Host would
+be heard as a Gap. So a Reader-Thread per Source loads the Sound ahead in
+Blocks of one Second: the whole Stream within 128 MiB of Samples, else a
+Window from the Place last read. A Read, that finds a Block missing, fetches
+it itself and waits for it, so Export and Waveform never take Silence for
+Sound. The Reader-Thread ends, when its Source is dropped.
+
+Validate Rate and Channel-Count of the Description and Range and Length of
+every Answer before use. Requests share Deadline, Back-Pressure and
+Cancellation with the Requests for Pictures.
+
+Include Regression-Coverage for exact Sample-Ranges, Resampling, refused
+Answers and the Read-Ahead.
+
+--- a/apps/filmcraft/src/host_frames.rs
++++ b/apps/filmcraft/src/host_frames.rs
+@@ -1,18 +1,23 @@
+ //! Optional native host frames. The launcher supplies a loopback port and credential through
+ //! the environment. Files contain only an opaque source id, never endpoints or credentials.
+-//! The host owns preparation and persistence. FilmCraft asks for exact media ticks on demand.
++//! The host owns preparation and persistence. FilmCraft asks for exact media ticks on demand,
++//! and for the sound of a source in sample ranges.
++use std::collections::{BTreeMap, BTreeSet};
+ use std::io::{self, BufRead, BufReader, Read, Write};
+ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+-use std::sync::{Arc, OnceLock};
++use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+ use std::time::{Duration, Instant};
+ 
+ use filmcraft_frame::{AudioBuffer, VideoFrame};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, Result, SharedReader, SharedSource};
++use filmcraft_time::TICKS_PER_SECOND;
+ use serde_json::{Value, json};
+ 
+ const MAGIC: &[u8] = b"FilmCraft Native Frames 1\n";
+ const HEADER_LIMIT: u64 = 16 * 1024;
+ const TIMEOUT: Duration = Duration::from_secs(30);
++// Sound is kept as the host's 16-bit samples, in blocks of one second.
++const SOUND_BYTES: u64 = 128 * 1024 * 1024;
+ static HOST: OnceLock<Host> = OnceLock::new();
+ 
+ #[derive(Clone)]
+@@ -21,6 +26,15 @@
+     token: String,
+ }
+ 
++/// What one connection asks the host for.
++enum Method {
++    Describe,
++    /// One picture at exact media ticks.
++    Frame(i64),
++    /// `count` samples of the sound from sample `first` on.
++    Sound(u64, u64),
++}
++
+ pub fn install() {
+     let port = std::env::var("FILMCRAFT_FRAMES_PORT").ok().and_then(|v| v.parse::<u16>().ok()).filter(|p| *p > 0);
+     let token = std::env::var("FILMCRAFT_FRAMES_TOKEN").ok().filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()));
+@@ -62,11 +76,12 @@
+     }
+ }
+ impl Host {
+-    fn request(&self, source: &str, time: Option<i64>) -> Result<(Value, BufReader<Connection>)> {
++    fn request(&self, source: &str, method: Method) -> Result<(Value, BufReader<Connection>)> {
+         let deadline = Instant::now() + TIMEOUT;
+-        let request = match time {
+-            Some(t) => json!({"token": self.token, "source": source, "method": "frame", "time": t.to_string()}),
+-            None => json!({"token": self.token, "source": source, "method": "describe"}),
++        let request = match method {
++            Method::Frame(t) => json!({"token": self.token, "source": source, "method": "frame", "time": t.to_string()}),
++            Method::Sound(first, count) => json!({"token": self.token, "source": source, "method": "sound", "first": first, "count": count}),
++            Method::Describe => json!({"token": self.token, "source": source, "method": "describe"}),
+         };
+         loop {
+             if filmcraft_media::cancel::cancelled() {
+@@ -105,22 +120,129 @@
+     }
+ 
+     fn source(&self, id: &str) -> Result<Source> {
+-        let (response, _) = self.request(id, None)?;
++        let (response, _) = self.request(id, Method::Describe)?;
+         let info: MediaInfo = serde_json::from_value(response["info"].clone()).map_err(error)?;
+-        let v = info.video.as_ref().ok_or_else(|| error("video stream required"))?;
+-        if !(1..=8192).contains(&v.width)
+-            || !(1..=8192).contains(&v.height)
+-            || u64::from(v.width) * u64::from(v.height) > 33_554_432
+-            || !(1..=9_007_199_254_740_991).contains(&info.duration.0)
+-            || !info.audio_streams.is_empty()
+-            || !(1..=120_000).contains(&v.frame_rate.num)
+-            || !(1..=10_000).contains(&v.frame_rate.den)
+-            || v.par != (1, 1)
+-            || v.pixel_format != "rgba8"
+-        {
+-            return Err(error("invalid source description"));
++        let source = Source::new(self.clone(), id, info)?;
++        if let Some(sound) = &source.sound {
++            // Without the reader the sound still plays: every read then fetches its own blocks.
++            let sound = sound.clone();
++            let _ = std::thread::Builder::new().name("host-sound".into()).spawn(move || sound.read_ahead());
++        }
++        Ok(source)
++    }
++}
++
++/// The one audio stream of a host source. The host answers sample ranges of the stream at its own
++/// rate, so sample numbers are the clock: sample `k` starts at `k / rate` seconds of media time.
++///
++/// The mixer reads sound on the audio thread, where a request to the host would be heard as a
++/// gap. So a reader thread loads the sound ahead in blocks of one second: the whole stream within
++/// [`SOUND_BYTES`], else a window from the place last read. A read that finds a block missing
++/// fetches it itself and waits for it, so export and waveform never get silence for sound.
++struct Sound {
++    host: Host,
++    id: String,
++    rate: u64,
++    channels: usize,
++    /// Samples (per channel) of the stream.
++    total: u64,
++    /// Blocks kept at most: [`SOUND_BYTES`] of samples, at least four seconds.
++    limit: u64,
++    blocks: Mutex<Blocks>,
++    /// Wakes the reader thread: the place last read moved, or the source closed.
++    wake: Condvar,
++}
++#[derive(Default)]
++struct Blocks {
++    /// Block number -> interleaved samples. A block holds `rate` samples; the last one may be shorter.
++    held: BTreeMap<u64, Arc<Vec<i16>>>,
++    /// The block of the last read: the read-ahead starts here.
++    last: u64,
++    closed: bool,
++}
++impl Sound {
++    fn lock(&self) -> MutexGuard<'_, Blocks> {
++        self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++    fn block_count(&self) -> u64 {
++        self.total.div_ceil(self.rate.max(1))
++    }
++    /// The blocks to keep, in the order they are fetched: from the last read to the end of the
++    /// stream, then from its start, as many as the memory budget allows.
++    fn window(&self, last: u64) -> impl Iterator<Item = u64> + use<> {
++        let count = self.block_count();
++        let last = last.min(count);
++        (last..count).chain(0..last).take(self.limit.min(count) as usize)
++    }
++    fn fetch(&self, block: u64) -> Result<Arc<Vec<i16>>> {
++        let first = block.checked_mul(self.rate).filter(|first| *first < self.total).ok_or_else(|| error("sound block outside source interval"))?;
++        let count = self.rate.min(self.total - first);
++        // At most 192000 samples of 8 channels: checked in `Source::new`.
++        let size = count.saturating_mul(self.channels as u64).saturating_mul(2);
++        let (header, mut reader) = self.host.request(&self.id, Method::Sound(first, count))?;
++        if header["bytes"].as_u64() != Some(size) || header["first"].as_u64() != Some(first) || header["count"].as_u64() != Some(count) {
++            return Err(error("incorrect sound range or byte count"));
++        }
++        let mut bytes = vec![0; size as usize];
++        reader.read_exact(&mut bytes).map_err(io_error)?;
++        if filmcraft_media::cancel::cancelled() {
++            return Err(MediaError::Cancelled);
++        }
++        Ok(Arc::new(bytes.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect()))
++    }
++    fn keep(&self, block: u64, samples: Arc<Vec<i16>>) {
++        let mut blocks = self.lock();
++        blocks.held.insert(block, samples);
++        if blocks.held.len() as u64 > self.limit {
++            let window: BTreeSet<u64> = self.window(blocks.last).collect();
++            blocks.held.retain(|number, _| *number == block || window.contains(number));
++        }
++    }
++    /// One block of the sound, from memory or else from the host.
++    fn block(&self, block: u64) -> Result<Arc<Vec<i16>>> {
++        if let Some(samples) = self.lock().held.get(&block) {
++            return Ok(samples.clone());
++        }
++        let samples = self.fetch(block)?;
++        self.keep(block, samples.clone());
++        Ok(samples)
++    }
++    /// Tell the reader thread, where the sound is read now.
++    fn seek(&self, block: u64) {
++        let mut blocks = self.lock();
++        if blocks.last != block {
++            blocks.last = block;
++            self.wake.notify_all();
++        }
++    }
++    fn close(&self) {
++        self.lock().closed = true;
++        self.wake.notify_all();
++    }
++    /// The reader thread: fetch the blocks of the window, that are missing, until the source closes.
++    fn read_ahead(&self) {
++        loop {
++            let next = {
++                let mut blocks = self.lock();
++                loop {
++                    if blocks.closed {
++                        return;
++                    }
++                    if let Some(block) = self.window(blocks.last).find(|block| !blocks.held.contains_key(block)) {
++                        break block;
++                    }
++                    blocks = self.wake.wait(blocks).unwrap_or_else(PoisonError::into_inner);
++                }
++            };
++            match self.fetch(next) {
++                Ok(samples) => self.keep(next, samples),
++                Err(e) => {
++                    // The reads themselves still fetch their blocks, and report what fails.
++                    log::warn!("native host sound: read-ahead stopped: {e}");
++                    return;
++                }
++            }
+         }
+-        Ok(Source { host: self.clone(), id: id.into(), info })
+     }
+ }
+ 
+@@ -140,6 +262,50 @@
+     host: Host,
+     id: String,
+     info: MediaInfo,
++    sound: Option<Arc<Sound>>,
++}
++impl Source {
++    /// A source for a description of the host. Starts no reader thread: see [`Host::source`].
++    fn new(host: Host, id: &str, info: MediaInfo) -> Result<Self> {
++        let v = info.video.as_ref().ok_or_else(|| error("video stream required"))?;
++        if !(1..=8192).contains(&v.width)
++            || !(1..=8192).contains(&v.height)
++            || u64::from(v.width) * u64::from(v.height) > 33_554_432
++            || !(1..=9_007_199_254_740_991).contains(&info.duration.0)
++            || info.audio_streams.len() > 1
++            || info.audio_streams.iter().any(|a| !(8_000..=192_000).contains(&a.sample_rate) || !(1..=8).contains(&a.channels))
++            || !(1..=120_000).contains(&v.frame_rate.num)
++            || !(1..=10_000).contains(&v.frame_rate.den)
++            || v.par != (1, 1)
++            || v.pixel_format != "rgba8"
++        {
++            return Err(error("invalid source description"));
++        }
++        let sound = info.audio_streams.first().map(|stream| {
++            let rate = u64::from(stream.sample_rate);
++            let channels = stream.channels as usize;
++            let total = (u128::from(info.duration.0.unsigned_abs()) * u128::from(rate)).div_ceil(u128::from(TICKS_PER_SECOND.unsigned_abs()).max(1));
++            let limit = (SOUND_BYTES / (rate * channels as u64 * 2).max(1)).max(4);
++            Arc::new(Sound {
++                host: host.clone(),
++                id: id.into(),
++                rate,
++                channels,
++                total: u64::try_from(total).unwrap_or(u64::MAX),
++                limit,
++                blocks: Mutex::default(),
++                wake: Condvar::new(),
++            })
++        });
++        Ok(Self { host, id: id.into(), info, sound })
++    }
++}
++impl Drop for Source {
++    fn drop(&mut self) {
++        if let Some(sound) = &self.sound {
++            sound.close();
++        }
++    }
+ }
+ impl MediaSource for Source {
+     fn info(&self) -> &MediaInfo {
+@@ -152,7 +318,7 @@
+         }
+         let v = self.info.video.as_ref().ok_or_else(|| error("missing video stream"))?;
+         let size = u64::from(v.width) * u64::from(v.height) * 4;
+-        let (header, mut reader) = self.host.request(&self.id, Some(request.time.0))?;
++        let (header, mut reader) = self.host.request(&self.id, Method::Frame(request.time.0))?;
+         if header["bytes"].as_u64() != Some(size) || header["time"].as_str() != Some(&request.time.0.to_string()) {
+             return Err(error("incorrect frame time or byte count"));
+         }
+@@ -164,8 +330,50 @@
+         Ok(Arc::new(VideoFrame::rgba8(v.width, v.height, pixels).with_pts(request.time)))
+     }
+ 
+-    fn audio(&self, _start: i64, _frames: usize, _rate: u32) -> Result<AudioBuffer> {
+-        Err(MediaError::NoStream("audio"))
++    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer> {
++        let Some(sound) = &self.sound else { return Err(MediaError::NoStream("audio")) };
++        let mut out = AudioBuffer::silence(sample_rate, sound.channels, frames);
++        if frames == 0 || sample_rate == 0 || sound.total == 0 {
++            return Ok(out);
++        }
++        // Linear interpolation when the rates differ, as the WAV reader does.
++        let ratio = sound.rate as f64 / f64::from(sample_rate);
++        let src_of = |slot: usize| start.saturating_add(slot as i64) as f64 * ratio;
++        let (lo, hi) = (src_of(0), src_of(frames - 1));
++        if hi < 0.0 || lo >= sound.total as f64 {
++            return Ok(out);
++        }
++        let first = lo.max(0.0).floor() as u64;
++        let last = (hi.floor() as u64).saturating_add(1).min(sound.total - 1);
++        let rate = sound.rate.max(1);
++        sound.seek(first / rate);
++        let mut held = BTreeMap::new();
++        for block in first / rate..=last / rate {
++            held.insert(block, sound.block(block)?);
++        }
++        let sample = |index: u64, channel: usize| {
++            let place = ((index % rate) as usize).saturating_mul(sound.channels).saturating_add(channel);
++            held.get(&(index / rate)).and_then(|samples| samples.get(place)).map_or(0.0, |value| f32::from(*value) / 32768.0)
++        };
++        for slot in 0..frames {
++            let src = src_of(slot);
++            if src < 0.0 {
++                continue;
++            }
++            let i0 = src.floor() as u64;
++            if i0 >= sound.total {
++                break;
++            }
++            let i1 = (i0 + 1).min(sound.total - 1);
++            let fraction = (src - i0 as f64) as f32;
++            for (channel, samples) in out.channels.iter_mut().enumerate() {
++                let (a, b) = (sample(i0, channel), sample(i1, channel));
++                if let Some(value) = samples.get_mut(slot) {
++                    *value = a + (b - a) * fraction;
++                }
++            }
++        }
++        Ok(out)
+     }
+ }
+ 
+@@ -181,7 +389,7 @@
+         for partial in [b"{".to_vec(), b"{\"ok\":true,\"time\":\"37\",\"bytes\":8}\n\0\0\0\0".to_vec()] {
+             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+             let host = Host { port: listener.local_addr().unwrap().port(), token: "a".repeat(64) };
+-            let source = Source { host, id: "test-source".into(), info: serde_json::from_value(info()).unwrap() };
++            let source = Source::new(host, "test-source", serde_json::from_value(info()).unwrap()).unwrap();
+             let flag = Arc::new(AtomicBool::new(false));
+             let cancel = flag.clone();
+             let (release, wait) = std::sync::mpsc::channel();
+@@ -252,7 +460,7 @@
+     #[test]
+     fn temporary_backpressure_retries_the_same_frame() {
+         let (host, worker) = host(vec![(json!({"ok":false,"busy":true}), vec![]), (json!({"ok":true,"time":"37","bytes":8}), vec![255; 8])]);
+-        let source = Source { host, id: "test-source".into(), info: serde_json::from_value(info()).unwrap() };
++        let source = Source::new(host, "test-source", serde_json::from_value(info()).unwrap()).unwrap();
+         let frame = source.video_frame(FrameRequest::full(Tick(37))).unwrap();
+         let requests = worker.join().unwrap();
+         assert_eq!(frame.pts, Tick(37));
+@@ -284,4 +492,71 @@
+         let flag = Arc::new(AtomicBool::new(true));
+         assert!(matches!(filmcraft_media::cancel::with_cancel(&flag, || host.source("x")), Err(MediaError::Cancelled)));
+     }
++
++    /// Two seconds with 8 kHz stereo sound: two blocks of 8000 samples.
++    fn sound_info() -> Value {
++        let mut value = info();
++        value["duration"] = json!(2 * TICKS_PER_SECOND);
++        value["audio_streams"] = json!([{"sample_rate":8000,"channels":2,"codec":"pcm_s16le","bits_per_sample":16}]);
++        value
++    }
++
++    /// A block, whose left samples count up from `first` and whose right samples are their negative.
++    fn sound_block(first: i16) -> (Value, Vec<u8>) {
++        let samples = (0..8000i16).flat_map(|n| [first + n, -(first + n)]).flat_map(i16::to_le_bytes).collect();
++        (json!({"ok":true,"first":i64::from(first),"count":8000,"bytes":32000}), samples)
++    }
++
++    #[test]
++    fn sound_reads_exact_sample_ranges_once_and_resamples() {
++        let (host, worker) = host(vec![sound_block(0)]);
++        let source = Source::new(host, "test-source", serde_json::from_value(sound_info()).unwrap()).unwrap();
++        let exact = source.audio(100, 3, 8000).unwrap();
++        assert_eq!(exact.channels, vec![vec![100.0 / 32768.0, 101.0 / 32768.0, 102.0 / 32768.0], vec![-100.0 / 32768.0, -101.0 / 32768.0, -102.0 / 32768.0]]);
++        // The block is held: the host, that answered once, is not asked again. Twice the rate reads between the samples.
++        let double = source.audio(200, 3, 16000).unwrap();
++        assert_eq!(double.channels[0], vec![100.0 / 32768.0, 100.5 / 32768.0, 101.0 / 32768.0]);
++        assert_eq!(source.audio(-2, 3, 8000).unwrap().channels[0], vec![0.0, 0.0, 0.0]);
++        assert_eq!(source.audio(16000, 2, 8000).unwrap().channels[0], vec![0.0, 0.0]);
++        let requests = worker.join().unwrap();
++        assert_eq!((requests[0]["method"].as_str(), requests[0]["first"].as_u64(), requests[0]["count"].as_u64()), (Some("sound"), Some(0), Some(8000)));
++        let silent = Source::new(Host { port: 1, token: "a".repeat(64) }, "x", serde_json::from_value(info()).unwrap()).unwrap();
++        assert!(matches!(silent.audio(0, 1, 8000), Err(MediaError::NoStream(_))));
++    }
++
++    #[test]
++    fn sound_refuses_wrong_ranges_sizes_and_descriptions() {
++        for (header, samples) in [
++            (json!({"ok":true,"first":0,"count":8000,"bytes":31998}), vec![0; 31998]),
++            (json!({"ok":true,"first":8000,"count":8000,"bytes":32000}), vec![0; 32000]),
++            (json!({"ok":true,"first":0,"count":8000,"bytes":32000}), vec![0; 31999]),
++            (json!({"ok":false,"error":"source changed"}), vec![]),
++        ] {
++            let (host, worker) = host(vec![(header, samples)]);
++            let source = Source::new(host, "x", serde_json::from_value(sound_info()).unwrap()).unwrap();
++            assert!(source.audio(0, 1, 8000).is_err());
++            worker.join().unwrap();
++        }
++        for (key, value) in [("sample_rate", 7999), ("channels", 9)] {
++            let mut invalid = sound_info();
++            invalid["audio_streams"][0][key] = json!(value);
++            assert!(Source::new(Host { port: 1, token: "a".repeat(64) }, "x", serde_json::from_value(invalid).unwrap()).is_err());
++        }
++    }
++
++    #[test]
++    fn sound_is_read_ahead_from_the_start() {
++        let (host, worker) = host(vec![(json!({"ok":true,"info":sound_info()}), vec![]), sound_block(0), sound_block(8000)]);
++        let source = host.source("test-source").unwrap();
++        // The reader thread asks for both blocks, without a read of the sound.
++        let requests = worker.join().unwrap();
++        assert_eq!(requests.iter().map(|r| r["first"].as_u64()).collect::<Vec<_>>(), vec![None, Some(0), Some(8000)]);
++        let sound = source.sound.clone().unwrap();
++        let deadline = Instant::now() + Duration::from_secs(3);
++        while sound.lock().held.len() < 2 && Instant::now() < deadline {
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        // No host is left: the read is served from memory.
++        assert_eq!(source.audio(15999, 1, 8000).unwrap().channels, vec![vec![15999.0 / 32768.0], vec![-15999.0 / 32768.0]]);
++    }
+ }
+--- a/docs/all-dings-addons.md
++++ b/docs/all-dings-addons.md
+@@ -101,7 +101,8 @@
+ Each TCP connection carries one JSON line:
+ `{"token":"…","source":"…","method":"describe"}` returns
+ `{"ok":true,"info":MediaInfo}`. The description must specify RGBA8, square
+-pixels, no audio, positive duration up to the largest safe JSON integer, at most
++pixels, at most one audio stream (8000 to 192000 Hz, 1 to 8 channels), positive
++duration up to the largest safe JSON integer, at most
+ 8192 pixels per side and 33,554,432 total pixels. Frame-rate numerator/denominator
+ are bounded to 120000/10000.
+ 
+@@ -118,6 +119,18 @@
+ Bad times, lengths and descriptions
+ fail before pixel allocation. Preview, thumbnails and export use the existing
+ native media interface and caches.
++`{"token":"…","source":"…","method":"sound","first":<sample>,"count":<samples>}`
++returns `{"ok":true,"first":<same>,"count":<same>,"bytes":<count*channels*2>}`
++and then exactly that many bytes: signed 16-bit little-endian interleaved samples
++of the stream at its own rate. Sample 0 starts with the first picture, and the
++stream is as long as the pictures. The reader asks in blocks of one second.
++The mixer reads sound on the audio thread, where a request to the host would be
++heard as a gap. So a reader thread per source loads the sound ahead: the whole
++stream within 128 MiB of samples (about eleven minutes of 48 kHz stereo), else a
++window from the place last read. A read that finds a block missing fetches it
++itself and waits for it, so export and waveform never take silence for sound.
++A wrong range or length fails the read.
++
+ Playback of projects containing `.fcframes` sources finishes one coherent
+ picture before catching up to the clock. This avoids starving a slow host by
+ continually cancelling its current render. Paused seeks and exports still ask

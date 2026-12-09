@@ -1,0 +1,493 @@
+Subject: Provide Sound from Host-Frame-Sources in the Web-App
+
+Let a Host-Frame-Source of the Web-App carry one Audio-Stream beside its
+Pictures. The Host passes readAudio(first, count) with the Source and answers
+Sample-Ranges of the Stream at its own Rate, as signed 16-Bit little-endian
+interleaved Samples. Sample 0 starts with the first Picture. A Source without
+Audio-Stream stays, as it is, and the Flag hostFramesSound tells a Host, that
+a Build knows this Contract.
+
+Mixer, Waveform and Export read Sound without waiting, and a missing Piece is
+Silence. So the Source loads its Sound ahead in Blocks of one Second with one
+Request at a Time: the whole Stream within 128 MiB of Samples, else a Window
+from the Place last read. A Read of a Block not held yet fails as pending and
+fetches that Block next. frameSources() reports the State of the Sound, so the
+Host can wait, until it stands ready, before it opens the Project.
+
+Validate Rate, Channel-Count and the exact Length of every Answer, bound the
+Memory and latch a failed Request as Error of the Source, as for Pictures.
+
+Include a synthetic Regression-Page for a Tone from a Host-Source.
+
+--- a/apps/filmcraft-web/src/host_frames.rs
++++ b/apps/filmcraft-web/src/host_frames.rs
+@@ -1,7 +1,8 @@
+-//! Time-addressed RGBA frames supplied by the embedding host. No domain-specific graph code.
++//! Time-addressed RGBA frames, and optionally their sound, supplied by the embedding host.
++//! No domain-specific graph code.
+ use filmcraft_frame::{AudioBuffer, VideoFrame};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, SharedReader, SharedSource};
+-use filmcraft_time::Tick;
++use filmcraft_time::{TICKS_PER_SECOND, Tick};
+ use serde_json::json;
+ use std::cell::{Cell, RefCell};
+ use std::collections::{BTreeMap, HashMap};
+@@ -14,6 +15,8 @@
+ // Complete host projects can contain up to 64 independently addressed layers.
+ const MAX_SOURCES: usize = 64;
+ const CACHE_BYTES: usize = 32 * 1024 * 1024;
++// Sound is kept as the host's 16-bit samples, in blocks of one second.
++const SOUND_BYTES: u64 = 128 * 1024 * 1024;
+ struct State {
+     info: MediaInfo,
+     read: js_sys::Function,
+@@ -21,6 +24,54 @@
+     pending: bool,
+     error: Option<String>,
+     reads: u64,
++    sound: Option<Sound>,
++}
++/// The one audio stream of a host source. The host answers sample ranges of the stream at its own
++/// rate, so sample numbers are the clock: sample `k` starts at `k / rate` seconds of media time.
++struct Sound {
++    read: js_sys::Function,
++    rate: u64,
++    channels: usize,
++    /// Samples (per channel) of the stream.
++    total: u64,
++    /// Blocks kept at most: [`SOUND_BYTES`] of samples, at least four seconds.
++    limit: u64,
++    /// Block number -> interleaved samples. A block holds `rate` samples; the last one may be shorter.
++    blocks: BTreeMap<u64, Arc<Vec<i16>>>,
++    pending: bool,
++    /// The block a reader did not find. It is fetched before the read-ahead continues.
++    want: Option<u64>,
++    /// The block of the last read: the read-ahead starts here.
++    last: u64,
++    reads: u64,
++}
++impl Sound {
++    fn block_count(&self) -> u64 {
++        self.total.div_ceil(self.rate.max(1))
++    }
++    /// The blocks to keep, in the order they are fetched: from the last read to the end of the
++    /// stream, then from its start, as many as the memory budget allows. A stream within the budget
++    /// is therefore loaded completely, without waiting for a reader to miss a block.
++    fn window(&self) -> impl Iterator<Item = u64> {
++        let count = self.block_count();
++        let last = self.last.min(count);
++        (last..count).chain(0..last).take(self.limit.min(count) as usize)
++    }
++    fn next(&mut self) -> Option<u64> {
++        let wanted = self.want.take().filter(|block| *block < self.block_count() && !self.blocks.contains_key(block));
++        if wanted.is_some() {
++            return wanted;
++        }
++        self.window().find(|block| !self.blocks.contains_key(block))
++    }
++    fn ready(&self) -> bool {
++        self.window().all(|block| self.blocks.contains_key(&block))
++    }
++    fn sample(&self, index: u64, channel: usize) -> f32 {
++        let block = self.blocks.get(&(index / self.rate.max(1)));
++        let place = ((index % self.rate.max(1)) as usize).saturating_mul(self.channels).saturating_add(channel);
++        block.and_then(|samples| samples.get(place)).map_or(0.0, |value| f32::from(*value) / 32768.0)
++    }
+ }
+ thread_local! {
+     static SOURCES: RefCell<HashMap<u32, State>> = RefCell::new(HashMap::new());
+@@ -32,6 +83,9 @@
+ fn field(v: &JsValue, key: &str) -> Result<JsValue, JsValue> {
+     js_sys::Reflect::get(v, &key.into())
+ }
++fn reason(e: &JsValue) -> String {
++    e.as_string().or_else(|| field(e, "message").ok().and_then(|v| v.as_string())).unwrap_or_else(|| format!("{e:?}"))
++}
+ 
+ pub fn install(obj: &js_sys::Object) -> Result<(), JsValue> {
+     filmcraft_codecs::register_reader_opener(open);
+@@ -51,13 +105,39 @@
+             || video.frame_rate.den == 0
+             || video.frame_rate.num > 120_000
+             || video.frame_rate.den > 10_000
+-            || !info.audio_streams.is_empty()
++            || info.audio_streams.len() > 1
++            || info.audio_streams.iter().any(|a| !(8_000..=192_000).contains(&a.sample_rate) || !(1..=8).contains(&a.channels))
+             || video.pixel_format != "rgba8"
+             || video.par != (1, 1)
+         {
+-            return Err(error("Invalid host frame description (RGBA8, <=32M pixels, sides <=8192, positive duration/rate, no audio)"));
++            return Err(error(
++                "Invalid host frame description (RGBA8, <=32M pixels, sides <=8192, positive duration/rate, at most one audio stream of 8..192 kHz and 1..8 channels)",
++            ));
+         }
+         let read = field(&value, "read")?.dyn_into::<js_sys::Function>()?;
++        let sound = match info.audio_streams.first() {
++            Some(stream) => {
++                let read =
++                    field(&value, "readAudio")?.dyn_into::<js_sys::Function>().map_err(|_| error("A host source with an audio stream needs readAudio"))?;
++                let rate = u64::from(stream.sample_rate);
++                let ticks = u128::from(u64::try_from(info.duration.0).unwrap_or(0));
++                let total = (ticks * u128::from(rate)).div_ceil(u128::from(TICKS_PER_SECOND.unsigned_abs()).max(1));
++                let block_bytes = rate * u64::from(stream.channels) * 2;
++                Some(Sound {
++                    read,
++                    rate,
++                    channels: stream.channels as usize,
++                    total: u64::try_from(total).unwrap_or(0),
++                    limit: (SOUND_BYTES / block_bytes.max(1)).max(4),
++                    blocks: BTreeMap::new(),
++                    pending: false,
++                    want: None,
++                    last: 0,
++                    reads: 0,
++                })
++            }
++            None => None,
++        };
+         let id = NEXT.with(|n| {
+             let id = n.get();
+             n.set(id.saturating_add(1));
+@@ -68,16 +148,20 @@
+             if s.len() >= MAX_SOURCES || id == u32::MAX {
+                 return Err(error("Host frame source limit (64) reached; close an existing source first"));
+             }
+-            s.insert(id, State { info: info.clone(), read, frames: BTreeMap::new(), pending: false, error: None, reads: 0 });
++            s.insert(id, State { info: info.clone(), read, frames: BTreeMap::new(), pending: false, error: None, reads: 0, sound });
+             Ok(())
+         })?;
+         let path = format!("/host-frames/{id}.fcframes");
+         let mut bytes = MAGIC.to_vec();
+         bytes.extend_from_slice(id.to_string().as_bytes());
+         crate::fs::put(&path, bytes);
++        // Sound is read synchronously by the mixer, the waveform and the export: load it ahead.
++        load_sound(id);
+         Ok(crate::api::to_js(&json!({"path":path, "handle":id})))
+     });
+     js_sys::Reflect::set(obj, &"provideFrames".into(), &provide.into_js_value())?;
++    // Lets a host see, that this build takes the sound of a source, before it describes one.
++    js_sys::Reflect::set(obj, &"hostFramesSound".into(), &JsValue::TRUE)?;
+     let close = Closure::<dyn Fn(u32)>::new(|id| {
+         SOURCES.with(|s| {
+             s.borrow_mut().remove(&id);
+@@ -90,7 +174,13 @@
+             crate::api::to_js(&json!(
+                 s.borrow()
+                     .iter()
+-                    .map(|(id, s)| json!({"handle":id,"reads":s.reads,"cached":s.frames.len(),"pending":s.pending,"error":s.error}))
++                    .map(|(id, s)| {
++                        let sound = s
++                            .sound
++                            .as_ref()
++                            .map(|a| json!({"reads":a.reads,"cached":a.blocks.len(),"blocks":a.block_count(),"pending":a.pending,"ready":a.ready()}));
++                        json!({"handle":id,"reads":s.reads,"cached":s.frames.len(),"pending":s.pending,"error":s.error,"sound":sound})
++                    })
+                     .collect::<Vec<_>>()
+             ))
+         })
+@@ -117,8 +207,71 @@
+     fn info(&self) -> &MediaInfo {
+         &self.info
+     }
+-    fn audio(&self, _: i64, _: usize, _: u32) -> Result<AudioBuffer, MediaError> {
+-        Err(MediaError::NoStream("audio"))
++    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
++        let result = SOURCES.with(|sources| {
++            let mut sources = sources.borrow_mut();
++            let s = sources.get_mut(&self.id).ok_or_else(|| {
++                filmcraft_media::pending::mark();
++                MediaError::Offline("Host frame source closed".into())
++            })?;
++            if s.sound.is_none() {
++                return Err(MediaError::NoStream("audio"));
++            }
++            if let Some(e) = &s.error {
++                // As for pictures: a failed host read must not become a silent export.
++                filmcraft_media::pending::mark();
++                return Err(MediaError::Decode(e.clone()));
++            }
++            let Some(sound) = s.sound.as_mut() else { return Err(MediaError::NoStream("audio")) };
++            let mut out = AudioBuffer::silence(sample_rate, sound.channels, frames);
++            if frames == 0 || sample_rate == 0 || sound.total == 0 {
++                return Ok(Ok(out));
++            }
++            // Linear interpolation when the rates differ, as the WAV reader does.
++            let ratio = sound.rate as f64 / f64::from(sample_rate);
++            let src_of = |slot: usize| start.saturating_add(slot as i64) as f64 * ratio;
++            let (lo, hi) = (src_of(0), src_of(frames - 1));
++            if hi < 0.0 || lo >= sound.total as f64 {
++                return Ok(Ok(out));
++            }
++            let first = lo.max(0.0).floor() as u64;
++            let last = (hi.floor() as u64).saturating_add(1).min(sound.total - 1);
++            let rate = sound.rate.max(1);
++            sound.last = first / rate;
++            if let Some(missing) = (first / rate..=last / rate).find(|block| !sound.blocks.contains_key(block)) {
++                sound.want = Some(missing);
++                return Ok(Err(()));
++            }
++            for slot in 0..frames {
++                let src = src_of(slot);
++                if src < 0.0 {
++                    continue;
++                }
++                let i0 = src.floor() as u64;
++                if i0 >= sound.total {
++                    break;
++                }
++                let i1 = (i0 + 1).min(sound.total - 1);
++                let fraction = (src - i0 as f64) as f32;
++                for (channel, samples) in out.channels.iter_mut().enumerate() {
++                    let (a, b) = (sound.sample(i0, channel), sound.sample(i1, channel));
++                    if let Some(sample) = samples.get_mut(slot) {
++                        *sample = a + (b - a) * fraction;
++                    }
++                }
++            }
++            Ok(Ok(out))
++        })?;
++        match result {
++            Ok(out) => Ok(out),
++            Err(()) => {
++                // The block is on its way. Whoever can wait (export, waveform) retries, the
++                // playback mixer plays this moment silent.
++                load_sound(self.id);
++                filmcraft_media::pending::mark();
++                Err(MediaError::Decode("Host sound pending".into()))
++            }
++        }
+     }
+     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+         if req.time.0 < 0 || req.time >= self.info.duration {
+@@ -168,9 +321,7 @@
+                                     }
+                                 }
+                                 Err(e) => {
+-                                    let reason =
+-                                        e.as_string().or_else(|| field(&e, "message").ok().and_then(|v| v.as_string())).unwrap_or_else(|| format!("{e:?}"));
+-                                    let message = format!("Host frame request failed: {reason}");
++                                    let message = format!("Host frame request failed: {}", reason(&e));
+                                     log::error!("{message}");
+                                     s.error = Some(message);
+                                 }
+@@ -185,15 +336,63 @@
+         })
+     }
+ }
+-async fn fetch(read: js_sys::Function, time: i64, w: u32, h: u32) -> Result<VideoFrame, JsValue> {
+-    let request = read.call1(&JsValue::NULL, &time.to_string().into())?;
++/// Fetch the next block of sound of source `id`, one at a time, until its window is complete.
++fn load_sound(id: u32) {
++    let request = SOURCES.with(|sources| {
++        let mut sources = sources.borrow_mut();
++        let s = sources.get_mut(&id)?;
++        if s.error.is_some() {
++            return None;
++        }
++        let sound = s.sound.as_mut()?;
++        if sound.pending {
++            return None;
++        }
++        let block = sound.next()?;
++        let first = block.checked_mul(sound.rate)?;
++        let count = sound.rate.min(sound.total.checked_sub(first)?);
++        sound.pending = true;
++        sound.reads = sound.reads.saturating_add(1);
++        Some((sound.read.clone(), block, first, count, sound.channels))
++    });
++    let Some((read, block, first, count, channels)) = request else { return };
++    wasm_bindgen_futures::spawn_local(async move {
++        let result = fetch_sound(read, first, count, channels).await;
++        SOURCES.with(|sources| {
++            let mut sources = sources.borrow_mut();
++            // Removed handles are never reused: late replies cannot affect replacement sources.
++            if let Some(s) = sources.get_mut(&id) {
++                let mut failed = None;
++                if let Some(sound) = s.sound.as_mut() {
++                    sound.pending = false;
++                    match result {
++                        Ok(samples) => {
++                            sound.blocks.insert(block, Arc::new(samples));
++                            let keep: Vec<u64> = sound.window().collect();
++                            sound.blocks.retain(|number, _| *number == block || keep.contains(number));
++                        }
++                        Err(e) => failed = Some(format!("Host sound request failed: {}", reason(&e))),
++                    }
++                }
++                if let Some(message) = failed {
++                    log::error!("{message}");
++                    s.error = Some(message);
++                }
++            }
++        });
++        load_sound(id);
++        crate::repaint();
++    });
++}
++/// Resolve a host answer, or fail after 15 seconds.
++async fn answer(request: JsValue, what: &'static str) -> Result<JsValue, JsValue> {
+     let window = web_sys::window().ok_or_else(|| error("No browser window"))?;
+     let mut callback = None;
+     let mut timer = None;
+     let timeout = js_sys::Promise::new(&mut |_, reject| {
+         let fail = reject.clone();
+         let closure = Closure::once(move || {
+-            let _ = fail.call1(&JsValue::NULL, &error("Host frame timeout"));
++            let _ = fail.call1(&JsValue::NULL, &error(what));
+         });
+         match window.set_timeout_with_callback_and_timeout_and_arguments_0(closure.as_ref().unchecked_ref(), 15000) {
+             Ok(id) => timer = Some(id),
+@@ -211,9 +410,24 @@
+         window.clear_timeout_with_handle(timer);
+     }
+     drop(callback);
+-    let result = result?;
++    result
++}
++async fn fetch(read: js_sys::Function, time: i64, w: u32, h: u32) -> Result<VideoFrame, JsValue> {
++    let request = read.call1(&JsValue::NULL, &time.to_string().into())?;
++    let result = answer(request, "Host frame timeout").await?;
+     if !result.is_instance_of::<js_sys::Uint8Array>() || field(&result, "byteLength")?.as_f64() != Some(f64::from(w) * f64::from(h) * 4.0) {
+         return Err(error("Host frame must be an exact width*height*4 Uint8Array (straight RGBA8)"));
+     }
+     Ok(VideoFrame::rgba8(w, h, js_sys::Uint8Array::new(&result).to_vec()).with_pts(Tick(time)))
+ }
++async fn fetch_sound(read: js_sys::Function, first: u64, count: u64, channels: usize) -> Result<Vec<i16>, JsValue> {
++    // Sample numbers stay below 2^53: the duration is a safe integer of ticks.
++    let request = read.call2(&JsValue::NULL, &JsValue::from_f64(first as f64), &JsValue::from_f64(count as f64))?;
++    let result = answer(request, "Host sound timeout").await?;
++    let bytes = (count as f64) * (channels as f64) * 2.0;
++    if !result.is_instance_of::<js_sys::Uint8Array>() || field(&result, "byteLength")?.as_f64() != Some(bytes) {
++        return Err(error("Host sound must be an exact count*channels*2 Uint8Array (signed 16-bit little-endian, interleaved)"));
++    }
++    let bytes = js_sys::Uint8Array::new(&result).to_vec();
++    Ok(bytes.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect())
++}
+--- /dev/null
++++ b/apps/filmcraft-web/tests/host-frame-sound.html
+@@ -0,0 +1,26 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Host source sound regression</title>
++<!-- Serve this directory on the same origin as the built app. Pass ?app=/filmcraft/index.html. -->
++<button id="run">Test host sound</button>
++<pre id="result" role="status">Ready</pre>
++<iframe id="app" title="Isolated FilmCraft test" style="width:100%;height:700px;border:0"></iframe>
++<script type="module">
++import {runHostSoundTest} from './host-frame-sound.mjs';
++const frame=document.querySelector('#app'), result=document.querySelector('#result'), button=document.querySelector('#run');
++frame.src=(new URLSearchParams(location.search).get('app') || 'index.html')+'?empty&norecover';
++button.onclick=async()=>{
++    button.disabled=true;
++    try {
++        result.textContent='Testing the sound of a host source…';
++        const deadline=Date.now()+60000;
++        while(!frame.contentWindow.filmcraftLoad?.readyMs) {
++            if(Date.now()>deadline) throw new Error('App did not load');
++            await new Promise(resolve=>setTimeout(resolve,100));
++        }
++        window.HOST_SOUND_TEST_RESULT=await runHostSoundTest(frame.contentWindow);
++    } catch(error) { window.HOST_SOUND_TEST_RESULT={ok:false,error:String(error)}; }
++    result.textContent=JSON.stringify(window.HOST_SOUND_TEST_RESULT,null,2);
++    button.disabled=false;
++};
++</script>
+--- /dev/null
++++ b/apps/filmcraft-web/tests/host-frame-sound.mjs
+@@ -0,0 +1,62 @@
++// Synthetic host source with sound: no media files or embedding adapter required.
++export async function runHostSoundTest(win = window) {
++    const api = win.filmcraft, wait = ms => new Promise(resolve => setTimeout(resolve, ms));
++    const check = (ok, message) => { if (!ok) throw new Error(message); };
++    const rate = 48000, channels = 2, seconds = 6, amplitude = 0.5;
++    const info = {name:'Tone', kind:'Movie', duration:seconds*254016000000,
++        video:{width:160,height:90,frame_rate:{num:30,den:1},par:[1,1],codec:'host-rgba',pixel_format:'rgba8',
++            color:{matrix:'Bt709',transfer:'Srgb',primaries:'Bt709',range:'Full'},has_alpha:true,bitrate:null},
++        audio_streams:[{sample_rate:rate,channels,codec:'pcm_s16le',bits_per_sample:16}],
++        container:'host-frames',start_timecode:null,file_size:null};
++    const read = () => new win.Uint8Array(160*90*4);
++    check(api.hostFramesSound === true, 'This build has no host sound');
++    let refused = false;
++    try { api.provideFrames({info, read}); } catch (error) { refused = String(error).includes('readAudio'); }
++    check(refused && api.frameSources().length === 0, 'A source with an audio stream and no readAudio must be refused');
++    const asked = [];
++    // The left channel carries a 440 Hz tone from second two on, the right channel is silent.
++    const source = api.provideFrames({info, read, readAudio: async (first, count) => {
++        asked.push([first, count]);
++        await wait(40);
++        const bytes = new win.Uint8Array(count*channels*2), view = new DataView(bytes.buffer);
++        for (let i = 0; i < count; i++) {
++            const n = first + i;
++            const value = n < 2*rate ? 0 : Math.round(32767*amplitude*Math.sin(2*Math.PI*440*n/rate));
++            view.setInt16(i*channels*2, value, true);
++        }
++        return bytes;
++    }});
++    const project = {format:'filmcraft.project',schema_version:15,generator:'Host sound regression',project:{
++        name:'Tone',settings:{renderer:'FilmCraft GPU Acceleration (wgpu)',video_display:'Timecode',audio_display_samples:true,
++            default_still_duration:1270080000000,default_transition_duration_frames:24,default_audio_transition_duration:254016000000},
++        root:{id:0,name:'Tone',children:[{Item:1},{Item:2}]},next_id:32,notes:'Synthetic regression',items:{
++            '1':{id:1,name:'Tone',label:'Forest',created:1,metadata:{},kind:{Sequence:{
++                settings:{width:160,height:90,frame_rate:info.video.frame_rate,par:[1,1],sample_rate:rate,drop_frame:false,preset:'Custom',
++                    audio_master:'Stereo',preview_codec:'ProRes 422',max_bit_depth:false,max_render_quality:false,working_space:'Rec. 709'},
++                video_tracks:[],audio_tracks:[],markers:[],mark_in:null,mark_out:null,work_area:null,start_timecode:0}}},
++            '2':{id:2,name:'Tone',label:'Iris',created:2,metadata:{},kind:{Media:{
++                media:{File:{path:source.path}},info,interpret:{frame_rate:null,par:null,ignore_alpha:false,invert_alpha:false},
++                mark_in:null,mark_out:null,markers:[],offline:false,proxy:null}}}}},
++        view:{open_sequences:[1],active_sequence:1,sequences:{}}};
++    try {
++        const deadline = Date.now()+20000;
++        let state;
++        while (!(state = api.frameSources().find(s => s.handle === source.handle))?.sound?.ready) {
++            check(!state?.error, 'Host source error: '+state?.error);
++            check(Date.now() < deadline, 'The sound did not become ready');
++            await wait(50);
++        }
++        check(state.sound.blocks === seconds && state.sound.cached === seconds, 'The sound is not held in blocks of one second');
++        check(asked.every(([first, count]) => first % rate === 0 && count === rate), 'A sound request left the block grid: '+JSON.stringify(asked));
++        await api.openProject(new win.File([JSON.stringify(project)],'Tone.fcproj'));
++        await api.execute('sequence.addTracks',{video:1,audio:1});
++        const {clips} = await api.execute('timeline.place',{item:2,at:0});
++        const all = await api.execute('clip.audioPeak',{clips});
++        const expected = 20*Math.log10(amplitude);
++        check(all.peakDb !== null && Math.abs(all.peakDb-expected) < 0.1, 'Peak of the tone is '+all.peakDb+' dB, expected '+expected);
++        return {ok:true,blocks:state.sound.blocks,reads:state.sound.reads,requests:asked.length,peakDb:all.peakDb,clips};
++    } finally {
++        await api.execute('file.newProject',{name:'Finished regression'});
++        api.closeFrames(source.handle);
++    }
++}
+--- a/docs/all-dings-addons.md
++++ b/docs/all-dings-addons.md
+@@ -28,7 +28,7 @@
+ 
+ `filmcraft.provideFrames({info, read})` returns `{path, handle}`. The host uses
+ that virtual file path in an ordinary media project item. `info` is MediaInfo
+-for a positive-duration RGBA8 video without audio, at most 33,554,432 pixels and 8192 per side.
++for a positive-duration RGBA8 video with at most one audio stream, at most 33,554,432 pixels and 8192 per side.
+ `read(ticks)` receives source time as an exact decimal integer string
+ (254016000000 ticks per second) and returns a Promise of straight RGBA8 bytes
+ in a Uint8Array from the FilmCraft window's realm. Each response must contain
+@@ -42,6 +42,22 @@
+ The host owns persistent bindings, authorization and reconnection after reload.
+ Virtual paths and handles alone cannot restore a saved source.
+ 
++A source with one audio stream (8000 to 192000 Hz, 1 to 8 channels) also passes
++`readAudio(first, count)`. It returns a Promise of `count` samples of the stream
++from sample `first` on, at the stream's own rate: a Uint8Array of exactly
++count * channels * 2 bytes, signed 16-bit little-endian, interleaved. Sample 0
++starts with the first picture, and the stream is as long as the pictures.
++`filmcraft.hostFramesSound` is `true` in a build with this contract.
++
++The mixer, the waveform and the export read sound without waiting, and a missing
++piece is silence. So the source loads its sound ahead in blocks of one second,
++one request at a time: the whole stream within 128 MiB of samples (about eleven
++minutes of 48 kHz stereo), else a window from the place last read. A read of a
++block not held yet fails as pending and fetches that block next.
++`frameSources()` reports `sound: {reads, cached, blocks, pending, ready}` per
++source with sound. The host should wait for `ready` before it opens the project.
++`apps/filmcraft-web/tests/host-frame-sound.html` exercises a synthetic tone.
++
+ During web playback, an unfinished asynchronous composite remains queued until
+ all its layers are ready. The next request then catches up to the playback clock;
+ completed pictures can be displayed even when more than six frames late. Layers

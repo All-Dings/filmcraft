@@ -3,3 +3,6 @@
 0003-Provide-temporal-frames-from-embedding-host.patch
 0004-Expose-program-frame-source-reads.patch
 0005-Provide-native-host-frame-sources.patch
+0006-Provide-sound-from-host-frame-sources.patch
+0007-Provide-sound-from-native-host-frame-sources.patch
+0008-Provide-host-sources-of-sound-alone.patch

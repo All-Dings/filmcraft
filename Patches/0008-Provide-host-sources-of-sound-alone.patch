@@ -1,0 +1,208 @@
+Subject: Provide Host-Sources of Sound alone in the Web-App
+
+Let a Host-Source of the Web-App be Sound alone, as the Voice of a Speaker.
+Its Description has no Pictures, the Kind AudioOnly and its one Audio-Stream,
+and the Host passes readAudio without read. The Stream is as long as the
+Duration of the Source. The Flag hostSoundSources tells a Host, that a Build
+knows this Contract.
+
+Such a Source answers no Picture and asks the Host for none. Its Sound is
+loaded ahead, validated and bounded, as the Sound of a Source with Pictures.
+A Source with neither Pictures nor Sound is refused.
+
+Extend the synthetic Regression-Page by a Tone from a Source of Sound alone.
+
+--- a/apps/filmcraft-web/src/host_frames.rs
++++ b/apps/filmcraft-web/src/host_frames.rs
+@@ -1,5 +1,5 @@
+ //! Time-addressed RGBA frames, and optionally their sound, supplied by the embedding host.
+-//! No domain-specific graph code.
++//! A source may also be sound alone, without pictures. No domain-specific graph code.
+ use filmcraft_frame::{AudioBuffer, VideoFrame};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, SharedReader, SharedSource};
+ use filmcraft_time::{TICKS_PER_SECOND, Tick};
+@@ -19,7 +19,8 @@
+ const SOUND_BYTES: u64 = 128 * 1024 * 1024;
+ struct State {
+     info: MediaInfo,
+-    read: js_sys::Function,
++    /// Reads one picture. `None` for a source of sound alone.
++    read: Option<js_sys::Function>,
+     frames: BTreeMap<i64, Arc<VideoFrame>>,
+     pending: bool,
+     error: Option<String>,
+@@ -91,30 +92,37 @@
+     filmcraft_codecs::register_reader_opener(open);
+     let provide = Closure::<dyn Fn(JsValue) -> Result<JsValue, JsValue>>::new(|value: JsValue| {
+         let info: MediaInfo = serde_json::from_value(crate::api::from_js(&field(&value, "info")?)).map_err(|e| error(&e.to_string()))?;
+-        let video = info.video.as_ref().ok_or_else(|| error("Expected video description"))?;
+-        let pixels = u64::from(video.width) * u64::from(video.height);
++        // A source of sound alone has no pictures to describe: it is its one audio stream.
++        let pictures = info.video.as_ref().is_none_or(|video| {
++            let pixels = u64::from(video.width) * u64::from(video.height);
++            pixels != 0
++                && pixels <= 33_554_432
++                && video.width <= 8192
++                && video.height <= 8192
++                && video.frame_rate.num != 0
++                && video.frame_rate.den != 0
++                && video.frame_rate.num <= 120_000
++                && video.frame_rate.den <= 10_000
++                && video.pixel_format == "rgba8"
++                && video.par == (1, 1)
++        });
+         if info.name.is_empty()
+             || info.name.len() > 256
+             || info.duration.0 <= 0
+             || info.duration.0 > 9_007_199_254_740_991
+-            || pixels == 0
+-            || pixels > 33_554_432
+-            || video.width > 8192
+-            || video.height > 8192
+-            || video.frame_rate.num == 0
+-            || video.frame_rate.den == 0
+-            || video.frame_rate.num > 120_000
+-            || video.frame_rate.den > 10_000
++            || !pictures
+             || info.audio_streams.len() > 1
++            || (info.video.is_none() && info.audio_streams.is_empty())
+             || info.audio_streams.iter().any(|a| !(8_000..=192_000).contains(&a.sample_rate) || !(1..=8).contains(&a.channels))
+-            || video.pixel_format != "rgba8"
+-            || video.par != (1, 1)
+         {
+             return Err(error(
+-                "Invalid host frame description (RGBA8, <=32M pixels, sides <=8192, positive duration/rate, at most one audio stream of 8..192 kHz and 1..8 channels)",
++                "Invalid host frame description (RGBA8, <=32M pixels, sides <=8192, positive duration/rate, at most one audio stream of 8..192 kHz and 1..8 channels, pictures or sound)",
+             ));
+         }
+-        let read = field(&value, "read")?.dyn_into::<js_sys::Function>()?;
++        let read = match info.video {
++            Some(_) => Some(field(&value, "read")?.dyn_into::<js_sys::Function>()?),
++            None => None,
++        };
+         let sound = match info.audio_streams.first() {
+             Some(stream) => {
+                 let read =
+@@ -162,6 +170,8 @@
+     js_sys::Reflect::set(obj, &"provideFrames".into(), &provide.into_js_value())?;
+     // Lets a host see, that this build takes the sound of a source, before it describes one.
+     js_sys::Reflect::set(obj, &"hostFramesSound".into(), &JsValue::TRUE)?;
++    // And that it takes a source of sound alone, without pictures.
++    js_sys::Reflect::set(obj, &"hostSoundSources".into(), &JsValue::TRUE)?;
+     let close = Closure::<dyn Fn(u32)>::new(|id| {
+         SOURCES.with(|s| {
+             s.borrow_mut().remove(&id);
+@@ -292,14 +302,14 @@
+             if let Some(frame) = s.frames.get(&req.time.0) {
+                 return Ok(frame.clone());
+             }
++            // A source of sound alone has no pictures and asks the host for none.
++            let (Some(read), Some(video)) = (s.read.clone(), s.info.video.as_ref()) else { return Err(MediaError::NoStream("video")) };
++            let (w, h) = (video.width, video.height);
+             if !s.pending {
+                 s.pending = true;
+                 s.reads = s.reads.saturating_add(1);
+-                let read = s.read.clone();
+                 let id = self.id;
+                 let time = req.time.0;
+-                let video = s.info.video.as_ref().ok_or(MediaError::NoStream("video"))?;
+-                let (w, h) = (video.width, video.height);
+                 wasm_bindgen_futures::spawn_local(async move {
+                     let result = fetch(read, time, w, h).await;
+                     SOURCES.with(|sources| {
+--- a/apps/filmcraft-web/tests/host-frame-sound.mjs
++++ b/apps/filmcraft-web/tests/host-frame-sound.mjs
+@@ -54,7 +54,67 @@
+         const all = await api.execute('clip.audioPeak',{clips});
+         const expected = 20*Math.log10(amplitude);
+         check(all.peakDb !== null && Math.abs(all.peakDb-expected) < 0.1, 'Peak of the tone is '+all.peakDb+' dB, expected '+expected);
+-        return {ok:true,blocks:state.sound.blocks,reads:state.sound.reads,requests:asked.length,peakDb:all.peakDb,clips};
++        const result = {ok:true,blocks:state.sound.blocks,reads:state.sound.reads,requests:asked.length,peakDb:all.peakDb,clips};
++        await api.execute('file.newProject',{name:'Finished regression'});
++        return {...result, soundSource: await runHostSoundSourceTest(win)};
++    } finally {
++        await api.execute('file.newProject',{name:'Finished regression'});
++        api.closeFrames(source.handle);
++    }
++}
++// A host source of sound alone, as a voice: no pictures and no read of pictures.
++export async function runHostSoundSourceTest(win = window) {
++    const api = win.filmcraft, wait = ms => new Promise(resolve => setTimeout(resolve, ms));
++    const check = (ok, message) => { if (!ok) throw new Error(message); };
++    const rate = 48000, channels = 2, seconds = 3, amplitude = 0.25;
++    const info = {name:'Voice', kind:'AudioOnly', duration:seconds*254016000000, video:null,
++        audio_streams:[{sample_rate:rate,channels,codec:'pcm_s16le',bits_per_sample:16}],
++        container:'host-frames',start_timecode:null,file_size:null};
++    check(api.hostSoundSources === true, 'This build has no host source of sound alone');
++    let refused = false;
++    const held = api.frameSources().length;
++    try { api.provideFrames({info:{...info, audio_streams:[]}}); } catch (error) { refused = String(error).includes('pictures or sound'); }
++    check(refused && api.frameSources().length === held, 'A source with neither pictures nor sound must be refused');
++    const tone = async (first, count) => {
++        await wait(20);
++        const bytes = new win.Uint8Array(count*channels*2), view = new DataView(bytes.buffer);
++        for (let i = 0; i < count; i++) {
++            const value = Math.round(32767*amplitude*Math.sin(2*Math.PI*440*(first+i)/rate));
++            view.setInt16(i*channels*2, value, true);
++            view.setInt16(i*channels*2+2, value, true);
++        }
++        return bytes;
++    };
++    const source = api.provideFrames({info, readAudio: tone});
++    const project = {format:'filmcraft.project',schema_version:15,generator:'Host sound regression',project:{
++        name:'Voice',settings:{renderer:'FilmCraft GPU Acceleration (wgpu)',video_display:'Timecode',audio_display_samples:true,
++            default_still_duration:1270080000000,default_transition_duration_frames:24,default_audio_transition_duration:254016000000},
++        root:{id:0,name:'Voice',children:[{Item:1},{Item:2}]},next_id:32,notes:'Synthetic regression',items:{
++            '1':{id:1,name:'Voice',label:'Forest',created:1,metadata:{},kind:{Sequence:{
++                settings:{width:160,height:90,frame_rate:{num:30,den:1},par:[1,1],sample_rate:rate,drop_frame:false,preset:'Custom',
++                    audio_master:'Stereo',preview_codec:'ProRes 422',max_bit_depth:false,max_render_quality:false,working_space:'Rec. 709'},
++                video_tracks:[],audio_tracks:[],markers:[],mark_in:null,mark_out:null,work_area:null,start_timecode:0}}},
++            '2':{id:2,name:'Voice',label:'Iris',created:2,metadata:{},kind:{Media:{
++                media:{File:{path:source.path}},info,interpret:{frame_rate:null,par:null,ignore_alpha:false,invert_alpha:false},
++                mark_in:null,mark_out:null,markers:[],offline:false,proxy:null}}}}},
++        view:{open_sequences:[1],active_sequence:1,sequences:{}}};
++    try {
++        const deadline = Date.now()+20000;
++        let state;
++        while (!(state = api.frameSources().find(s => s.handle === source.handle))?.sound?.ready) {
++            check(!state?.error, 'Host source error: '+state?.error);
++            check(Date.now() < deadline, 'The sound did not become ready');
++            await wait(50);
++        }
++        await api.openProject(new win.File([JSON.stringify(project)],'Voice.fcproj'));
++        await api.execute('sequence.addTracks',{video:1,audio:1});
++        const {clips} = await api.execute('timeline.place',{item:2,at:0});
++        const all = await api.execute('clip.audioPeak',{clips});
++        const expected = 20*Math.log10(amplitude);
++        check(all.peakDb !== null && Math.abs(all.peakDb-expected) < 0.1, 'Peak of the voice is '+all.peakDb+' dB, expected '+expected);
++        state = api.frameSources().find(s => s.handle === source.handle);
++        check(state.reads === 0 && !state.error, 'A source of sound alone was asked for a picture: '+JSON.stringify(state));
++        return {ok:true,blocks:state.sound.blocks,peakDb:all.peakDb,clips};
+     } finally {
+         await api.execute('file.newProject',{name:'Finished regression'});
+         api.closeFrames(source.handle);
+--- a/docs/all-dings-addons.md
++++ b/docs/all-dings-addons.md
+@@ -49,6 +49,12 @@
+ starts with the first picture, and the stream is as long as the pictures.
+ `filmcraft.hostFramesSound` is `true` in a build with this contract.
+ 
++A source may be sound alone, as a voice: its `info` has `video: null`, the kind
++`AudioOnly` and its one audio stream, and it passes `readAudio` without `read`.
++The stream is as long as the duration of the source. A source with neither
++pictures nor sound is refused. `filmcraft.hostSoundSources` is `true` in a build
++with this contract.
++
+ The mixer, the waveform and the export read sound without waiting, and a missing
+ piece is silence. So the source loads its sound ahead in blocks of one second,
+ one request at a time: the whole stream within 128 MiB of samples (about eleven
+@@ -56,7 +62,8 @@
+ block not held yet fails as pending and fetches that block next.
+ `frameSources()` reports `sound: {reads, cached, blocks, pending, ready}` per
+ source with sound. The host should wait for `ready` before it opens the project.
+-`apps/filmcraft-web/tests/host-frame-sound.html` exercises a synthetic tone.
++`apps/filmcraft-web/tests/host-frame-sound.html` exercises a synthetic tone,
++with pictures and as a source of sound alone.
+ 
+ During web playback, an unfinished asynchronous composite remains queued until
+ all its layers are ready. The next request then catches up to the playback clock;
