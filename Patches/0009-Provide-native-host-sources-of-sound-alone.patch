@@ -1,0 +1,116 @@
+Subject: Provide native Host-Sources of Sound alone
+
+Let a native Host-Source be Sound alone, as the Voice of a Speaker, as the
+Web-App does. Its Description has no Pictures, the Kind AudioOnly and its one
+Audio-Stream. The Stream is as long as the Duration of the Source.
+
+Such a Source answers no Picture and asks the Launcher for none. Its Sound is
+loaded ahead, validated and bounded, as the Sound of a Source with Pictures.
+A Source with neither Pictures nor Sound is refused. The Protocol keeps its
+Methods and the Descriptor of a Source.
+
+Include Regression-Coverage for the Sound of such a Source, the Picture it
+does not ask for and the refused empty Description.
+
+--- a/apps/filmcraft/src/host_frames.rs
++++ b/apps/filmcraft/src/host_frames.rs
+@@ -1,7 +1,8 @@
+ //! Optional native host frames. The launcher supplies a loopback port and credential through
+ //! the environment. Files contain only an opaque source id, never endpoints or credentials.
+ //! The host owns preparation and persistence. FilmCraft asks for exact media ticks on demand,
+-//! and for the sound of a source in sample ranges.
++//! and for the sound of a source in sample ranges. A source may also be sound alone, without
++//! pictures.
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::io::{self, BufRead, BufReader, Read, Write};
+ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+@@ -267,17 +268,21 @@
+ impl Source {
+     /// A source for a description of the host. Starts no reader thread: see [`Host::source`].
+     fn new(host: Host, id: &str, info: MediaInfo) -> Result<Self> {
+-        let v = info.video.as_ref().ok_or_else(|| error("video stream required"))?;
+-        if !(1..=8192).contains(&v.width)
+-            || !(1..=8192).contains(&v.height)
+-            || u64::from(v.width) * u64::from(v.height) > 33_554_432
++        // A source of sound alone has no pictures to describe: it is its one audio stream.
++        let pictures = info.video.as_ref().is_none_or(|v| {
++            (1..=8192).contains(&v.width)
++                && (1..=8192).contains(&v.height)
++                && u64::from(v.width) * u64::from(v.height) <= 33_554_432
++                && (1..=120_000).contains(&v.frame_rate.num)
++                && (1..=10_000).contains(&v.frame_rate.den)
++                && v.par == (1, 1)
++                && v.pixel_format == "rgba8"
++        });
++        if !pictures
+             || !(1..=9_007_199_254_740_991).contains(&info.duration.0)
+             || info.audio_streams.len() > 1
++            || (info.video.is_none() && info.audio_streams.is_empty())
+             || info.audio_streams.iter().any(|a| !(8_000..=192_000).contains(&a.sample_rate) || !(1..=8).contains(&a.channels))
+-            || !(1..=120_000).contains(&v.frame_rate.num)
+-            || !(1..=10_000).contains(&v.frame_rate.den)
+-            || v.par != (1, 1)
+-            || v.pixel_format != "rgba8"
+         {
+             return Err(error("invalid source description"));
+         }
+@@ -313,10 +318,11 @@
+     }
+ 
+     fn video_frame(&self, request: FrameRequest) -> Result<Arc<VideoFrame>> {
++        // A source of sound alone has no pictures and asks the host for none.
++        let Some(v) = self.info.video.as_ref() else { return Err(MediaError::NoStream("video")) };
+         if request.time.0 < 0 || request.time >= self.info.duration {
+             return Err(error("frame outside source interval"));
+         }
+-        let v = self.info.video.as_ref().ok_or_else(|| error("missing video stream"))?;
+         let size = u64::from(v.width) * u64::from(v.height) * 4;
+         let (header, mut reader) = self.host.request(&self.id, Method::Frame(request.time.0))?;
+         if header["bytes"].as_u64() != Some(size) || header["time"].as_str() != Some(&request.time.0.to_string()) {
+@@ -545,6 +551,22 @@
+     }
+ 
+     #[test]
++    fn a_source_of_sound_alone_reads_its_sound_and_asks_for_no_picture() {
++        let mut voice = sound_info();
++        voice["kind"] = json!("AudioOnly");
++        voice["video"] = Value::Null;
++        // The host answers one request. A request for a picture would take the answer of the sound.
++        let (host, worker) = host(vec![sound_block(0)]);
++        let source = Source::new(host, "voice", serde_json::from_value(voice.clone()).unwrap()).unwrap();
++        assert!(matches!(source.video_frame(FrameRequest::full(Tick(0))), Err(MediaError::NoStream(_))));
++        assert_eq!(source.audio(100, 1, 8000).unwrap().channels, vec![vec![100.0 / 32768.0], vec![-100.0 / 32768.0]]);
++        assert_eq!(worker.join().unwrap().iter().map(|r| r["method"].as_str()).collect::<Vec<_>>(), vec![Some("sound")]);
++        // A source with neither pictures nor sound is refused.
++        voice["audio_streams"] = json!([]);
++        assert!(Source::new(Host { port: 1, token: "a".repeat(64) }, "x", serde_json::from_value(voice).unwrap()).is_err());
++    }
++
++    #[test]
+     fn sound_is_read_ahead_from_the_start() {
+         let (host, worker) = host(vec![(json!({"ok":true,"info":sound_info()}), vec![]), sound_block(0), sound_block(8000)]);
+         let source = host.source("test-source").unwrap();
+--- a/docs/all-dings-addons.md
++++ b/docs/all-dings-addons.md
+@@ -111,7 +111,9 @@
+ pixels, at most one audio stream (8000 to 192000 Hz, 1 to 8 channels), positive
+ duration up to the largest safe JSON integer, at most
+ 8192 pixels per side and 33,554,432 total pixels. Frame-rate numerator/denominator
+-are bounded to 120000/10000.
++are bounded to 120000/10000. A source may be sound alone, as a voice: its
++description has `video: null`, the kind `AudioOnly` and its one audio stream.
++A description with neither pictures nor sound is refused.
+ 
+ `{"token":"…","source":"…","method":"frame","time":"<ticks>"}` returns
+ `{"ok":true,"time":"<same ticks>","bytes":<width*height*4>}` and then exactly
+@@ -130,7 +132,9 @@
+ returns `{"ok":true,"first":<same>,"count":<same>,"bytes":<count*channels*2>}`
+ and then exactly that many bytes: signed 16-bit little-endian interleaved samples
+ of the stream at its own rate. Sample 0 starts with the first picture, and the
+-stream is as long as the pictures. The reader asks in blocks of one second.
++stream is as long as the pictures. The stream of a source of sound alone is as
++long as the duration of the source, and the reader asks such a source for no
++picture. The reader asks in blocks of one second.
+ The mixer reads sound on the audio thread, where a request to the host would be
+ heard as a gap. So a reader thread per source loads the sound ahead: the whole
+ stream within 128 MiB of samples (about eleven minutes of 48 kHz stereo), else a
