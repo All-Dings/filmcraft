@@ -1,13 +1,13 @@
 --- a/apps/filmcraft-web/src/api.rs
 +++ b/apps/filmcraft-web/src/api.rs
-@@ -213,6 +213,7 @@ pub fn install() -> Result<(), JsValue>
+@@ -206,6 +206,7 @@
          .into_js_value(),
      )?;
      crate::host_media::install(&obj)?;
 +    crate::host_frames::install(&obj)?;
-     let w = web_sys::window().ok_or("no window")?;
-     js_sys::Reflect::set(&w, &"filmcraft".into(), &obj)?;
      Ok(())
+ }
+ 
 --- /dev/null
 +++ b/apps/filmcraft-web/src/host_frames.rs
 @@ -0,0 +1,219 @@
@@ -232,17 +232,17 @@
 +}
 --- a/apps/filmcraft-web/src/lib.rs
 +++ b/apps/filmcraft-web/src/lib.rs
-@@ -22,6 +22,7 @@ pub mod api;
- pub mod audio;
+@@ -23,6 +23,7 @@
  pub mod download_pacing;
  pub mod fs;
+ pub mod host;
 +mod host_frames;
  mod host_media;
  mod host_source;
- pub mod import;
+ pub mod hostmode;
 --- a/docs/all-dings-addons.md
 +++ b/docs/all-dings-addons.md
-@@ -23,3 +23,40 @@ Host sources are not copied into OPFS. T
+@@ -23,3 +23,40 @@
  network transport and re-registration after a reload belong to the embedding
  host; the bridge contains no application-specific reference format. Sources
  cannot be exported with `readFile`, which returns registered Blobs/memory files.
@@ -285,18 +285,20 @@
 +its project schema, timeline and compositor are unchanged.
 --- a/crates/ui-egui/src/frames.rs
 +++ b/crates/ui-egui/src/frames.rs
-@@ -69,6 +69,10 @@ pub struct FrameKey {
+@@ -71,6 +71,12 @@
      pub draft: bool,
  }
  
-+fn same_view(a: FrameKey, b: FrameKey) -> bool {
++/// Whether two keys are for one coherent picture of playback: the same target, size, revision
++/// and draft mode, at any frame.
++fn same_picture(a: FrameKey, b: FrameKey) -> bool {
 +    a.target == b.target && a.size == b.size && a.revision == b.revision && a.draft == b.draft
 +}
 +
  /// Whether a monitor frame is requested with draft decoding ([`FrameKey::draft`]): only while
  /// playing, at 1/2 resolution or lower, with the preference on.
  pub fn draft_playback(playing: bool, scale: f32, enabled: bool) -> bool {
-@@ -630,6 +634,29 @@ impl FrameServer {
+@@ -854,6 +860,38 @@
      /// not be ready in time are not started and the workers get evenly spaced frames they can
      /// finish ([`playback_plan`]). While `preroll` (clock not started yet) every frame is wanted.
      pub fn schedule_playback(&self, key: FrameKey, rate: filmcraft_time::FrameRate, scale: f32, project: &Arc<Project>, speed: f64, preroll: bool) {
@@ -304,8 +306,8 @@
 +            // Async sources return Pending to pump(), then complete on a later
 +            // browser turn. Replacing that job every clock tick starves the
 +            // composite forever. Finish one coherent picture, then catch up.
-+            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-+            let pending = q.iter().find(|j| j.prio == 0 && same_view(j.key, key)).map(|j| j.key);
++            let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
++            let pending = q.iter().find(|j| j.prio == 0 && same_picture(j.key, key)).map(|j| j.key);
 +            q.retain(|j| j.key.target != key.target || Some(j.key) == pending);
 +            drop(q);
 +            if pending.is_none() {
@@ -318,7 +320,16 @@
 +                    Some(key)
 +                };
 +                if let Some(next) = next {
-+                    self.request_job(next, rate.tick_of(next.frame), scale, project, 0, true, None);
++                    self.request_job(FrameRequest {
++                        key: next,
++                        time: rate.tick_of(next.frame),
++                        scale,
++                        project,
++                        priority: 0,
++                        prefetch: true,
++                        catch_up: None,
++                        view: 0,
++                    });
 +                }
 +            }
 +            return;
@@ -326,8 +337,8 @@
          let dir = if speed < 0.0 { -1 } else { 1 };
          let step = speed.abs().max(1.0) as i64;
          let fps = rate.as_f64() * speed.abs().max(1.0) / step as f64;
-@@ -666,6 +693,19 @@ impl FrameServer {
-         *self.shared.render_cost.lock().unwrap_or_else(|e| e.into_inner())
+@@ -975,6 +1013,19 @@
+         *self.shared.render_cost.lock().unwrap_or_else(PoisonError::into_inner)
      }
  
 +    /// Latest completed coherent picture in the playback direction, even when
@@ -335,11 +346,11 @@
 +    /// Never borrow pixels from another view, revision or draft mode.
 +    pub fn async_playback_picture(&self, key: FrameKey, speed: f64) -> Option<FrameKey> {
 +        let keys: Vec<_> = match key.target {
-+            Target::SequencePlan(_) => self.shared.plans.lock().unwrap_or_else(|e| e.into_inner()).map.keys().copied().collect(),
-+            _ => self.shared.done.lock().unwrap_or_else(|e| e.into_inner()).map.keys().copied().collect(),
++            Target::SequencePlan(..) => self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.keys().copied().collect(),
++            _ => self.shared.done.lock().unwrap_or_else(PoisonError::into_inner).map.keys().copied().collect(),
 +        };
 +        keys.into_iter()
-+            .filter(|k| same_view(*k, key) && if speed < 0.0 { k.frame >= key.frame } else { k.frame <= key.frame })
++            .filter(|k| same_picture(*k, key) && if speed < 0.0 { k.frame >= key.frame } else { k.frame <= key.frame })
 +            .min_by_key(|k| (i128::from(k.frame) - i128::from(key.frame)).abs())
 +    }
 +
@@ -348,21 +359,35 @@
      /// would otherwise go on to decode a frame playback has passed, possibly from its keyframe.
 --- a/crates/ui-egui/src/panels/monitor.rs
 +++ b/crates/ui-egui/src/panels/monitor.rs
-@@ -216,7 +216,13 @@ pub fn show(app: &mut FilmcraftApp, ui:
-         } else {
-             app.frames.request(key, rate.tick_of(frame), scale, &project, 0);
-         }
--        let asked = asked_before(app, prefix, key, playing);
-+        let mut asked = asked_before(app, prefix, key, playing);
-+        if cfg!(target_arch = "wasm32") && playing {
-+            let speed = if which == Which::Program { app.playback.speed } else { app.source_playback.clock.speed };
-+            if let Some(ready) = app.frames.async_playback_picture(key, speed) {
-+                asked.push(ready);
-+            }
-+        }
-         let tex_name = if channel {
-             format!("monitor-{prefix}-{display:?}")
-         } else if grid {
+@@ -95,7 +95,7 @@
+     } else {
+         app.frames.request(key, rate.tick_of(frame), scale, &project, 0);
+     }
+-    let asked = asked_before(app, prefix, key, playing);
++    let asked = asked_with_coherent(app, prefix, key, playing, speed, cfg!(target_arch = "wasm32"));
+     let tex_name = if channel {
+         format!("monitor-{prefix}-{display:?}")
+     } else if grid {
+@@ -593,6 +593,19 @@
+ /// is ready.
+ const ASKED_KEYS: usize = 64;
+ 
++/// [`asked_before`], and while a coherent playback runs (`coherent`) its latest finished picture:
++/// a picture of an asynchronous source may take longer than the usual look-back allows.
++fn asked_with_coherent(app: &mut FilmcraftApp, prefix: &str, key: FrameKey, playing: bool, speed: f64, coherent: bool) -> Vec<FrameKey> {
++    let mut asked = asked_before(app, prefix, key, playing);
++    if coherent
++        && playing
++        && let Some(ready) = app.frames.async_playback_picture(key, speed)
++    {
++        asked.push(ready);
++    }
++    asked
++}
++
+ /// Note that the monitor `prefix` asks for `key`, and return the frames it asked for on the passes
+ /// before, newest first: the stand-ins for `key` while it renders.
+ ///
 --- /dev/null
 +++ b/apps/filmcraft-web/tests/host-frame-playback.html
 @@ -0,0 +1,26 @@

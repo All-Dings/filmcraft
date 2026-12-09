@@ -24,13 +24,14 @@ malformed Responses and Playback-Scheduling with pending Frames.
 
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1694,9 +1694,12 @@
-  "cpal",
+@@ -2854,10 +2854,13 @@
+  "craft-update",
   "eframe",
   "egui",
 + "filmcraft-codecs",
   "filmcraft-engine",
   "filmcraft-export",
+  "filmcraft-format",
 + "filmcraft-frame",
   "filmcraft-gpu",
 + "filmcraft-media",
@@ -39,16 +40,16 @@ malformed Responses and Playback-Scheduling with pending Frames.
   "filmcraft-render",
 --- a/apps/filmcraft/Cargo.toml
 +++ b/apps/filmcraft/Cargo.toml
-@@ -19,6 +19,9 @@
- 
+@@ -20,6 +20,9 @@
  [dependencies]
+ craft-control-protocol = { workspace = true }
  filmcraft-engine = { workspace = true }
 +filmcraft-codecs = { workspace = true }
 +filmcraft-media = { workspace = true }
 +filmcraft-frame = { workspace = true }
  filmcraft-export = { workspace = true }
- filmcraft-project = { workspace = true }
- filmcraft-render = { workspace = true }
+ # The durable no-follow session record (nightly_session.rs).
+ filmcraft-format = { workspace = true }
 --- /dev/null
 +++ b/apps/filmcraft/src/host_frames.rs
 @@ -0,0 +1,287 @@
@@ -341,15 +342,15 @@ malformed Responses and Playback-Scheduling with pending Frames.
 +}
 --- a/apps/filmcraft/src/main.rs
 +++ b/apps/filmcraft/src/main.rs
-@@ -33,6 +33,7 @@
+@@ -36,6 +36,7 @@
  mod dev_icon;
  mod file_filters;
  mod graphics;
 +mod host_frames;
+ mod launch_profile;
  mod logging;
  #[cfg(target_os = "macos")]
- mod native_menu;
-@@ -121,6 +122,7 @@
+@@ -281,6 +282,7 @@
      // OS hardware video decoders (VideoToolbox on macOS) in front of our own; Settings ▸ Playback ▸
      // Hardware decoding switches them off. Unsupported streams and failures use our decoders.
      register_hardware_decoders();
@@ -404,7 +405,7 @@ malformed Responses and Playback-Scheduling with pending Frames.
 +The native reader has no application-specific recipe or reference schema.
 --- a/crates/ui-egui/src/frames.rs
 +++ b/crates/ui-egui/src/frames.rs
-@@ -73,6 +73,17 @@
+@@ -77,6 +77,17 @@
      a.target == b.target && a.size == b.size && a.revision == b.revision && a.draft == b.draft
  }
  
@@ -422,7 +423,7 @@ malformed Responses and Playback-Scheduling with pending Frames.
  /// Whether a monitor frame is requested with draft decoding ([`FrameKey::draft`]): only while
  /// playing, at 1/2 resolution or lower, with the preference on.
  pub fn draft_playback(playing: bool, scale: f32, enabled: bool) -> bool {
-@@ -678,13 +689,24 @@
+@@ -905,13 +916,24 @@
      /// not be ready in time are not started and the workers get evenly spaced frames they can
      /// finish ([`playback_plan`]). While `preroll` (clock not started yet) every frame is wanted.
      pub fn schedule_playback(&self, key: FrameKey, rate: filmcraft_time::FrameRate, scale: f32, project: &Arc<Project>, speed: f64, preroll: bool) {
@@ -431,17 +432,17 @@ malformed Responses and Playback-Scheduling with pending Frames.
              // Async sources return Pending to pump(), then complete on a later
              // browser turn. Replacing that job every clock tick starves the
              // composite forever. Finish one coherent picture, then catch up.
-             let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
--            let pending = q.iter().find(|j| j.prio == 0 && same_view(j.key, key)).map(|j| j.key);
-+            let running = self.shared.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+             let mut q = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+-            let pending = q.iter().find(|j| j.prio == 0 && same_picture(j.key, key)).map(|j| j.key);
++            let running = self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
 +            let pending = running
 +                .iter()
-+                .find(|(k, cancel, _)| same_view(*k, key) && !cancel.load(Ordering::Relaxed))
-+                .map(|(k, _, _)| *k)
-+                .or_else(|| q.iter().find(|j| j.prio == 0 && same_view(j.key, key)).map(|j| j.key));
++                .find(|(k, cancel, ..)| same_picture(*k, key) && !cancel.load(Ordering::Relaxed))
++                .map(|(k, ..)| *k)
++                .or_else(|| q.iter().find(|j| j.prio == 0 && same_picture(j.key, key)).map(|j| j.key));
              q.retain(|j| j.key.target != key.target || Some(j.key) == pending);
-+            for (k, cancel, _) in running.iter() {
-+                if k.target == key.target && !same_view(*k, key) {
++            for (k, cancel, ..) in running.iter() {
++                if k.target == key.target && !same_picture(*k, key) {
 +                    cancel.store(true, Ordering::Relaxed);
 +                }
 +            }
@@ -449,8 +450,8 @@ malformed Responses and Playback-Scheduling with pending Frames.
              drop(q);
              if pending.is_none() {
                  let next = if preroll {
-@@ -1121,6 +1143,35 @@
-     use filmcraft_project::ItemId;
+@@ -1584,6 +1606,35 @@
+     }
  
      #[test]
 +    fn host_playback_finishes_in_flight_picture_and_cancels_on_stop_or_revision() {
@@ -464,7 +465,7 @@ malformed Responses and Playback-Scheduling with pending Frames.
 +        let server = FrameServer::new(session.media.clone(), session.services.clone(), session.previews.clone(), 1);
 +        let key = FrameKey { target: Target::Sequence(ItemId(1)), frame: 0, size: 500, revision: 1, draft: false };
 +        let cancel = Arc::new(AtomicBool::new(false));
-+        server.shared.in_flight.lock().unwrap().push((key, cancel.clone(), true));
++        server.shared.in_flight.lock().unwrap().push((key, cancel.clone(), true, 0));
 +        let rate = filmcraft_time::FrameRate::new(30, 1);
 +        for frame in 1..100 {
 +            server.schedule_playback(FrameKey { frame, ..key }, rate, 0.5, &session.project, 1.0, false);
@@ -473,7 +474,7 @@ malformed Responses and Playback-Scheduling with pending Frames.
 +        assert_eq!(server.queue_len(), 0, "do not queue a render for every clock tick");
 +        let newer = FrameKey { revision: 2, frame: 100, ..key };
 +        let next_cancel = Arc::new(AtomicBool::new(false));
-+        server.shared.in_flight.lock().unwrap().push((newer, next_cancel.clone(), true));
++        server.shared.in_flight.lock().unwrap().push((newer, next_cancel.clone(), true, 0));
 +        server.schedule_playback(newer, rate, 0.5, &session.project, 1.0, false);
 +        assert!(cancel.load(Ordering::Relaxed));
 +        assert!(!next_cancel.load(Ordering::Relaxed));
@@ -487,12 +488,12 @@ malformed Responses and Playback-Scheduling with pending Frames.
          trace.record(ItemId(1), filmcraft_time::Tick(3));
 --- a/crates/ui-egui/src/panels/monitor.rs
 +++ b/crates/ui-egui/src/panels/monitor.rs
-@@ -217,7 +217,7 @@
-             app.frames.request(key, rate.tick_of(frame), scale, &project, 0);
-         }
-         let mut asked = asked_before(app, prefix, key, playing);
--        if cfg!(target_arch = "wasm32") && playing {
-+        if crate::frames::coherent_playback(&project) && playing {
-             let speed = if which == Which::Program { app.playback.speed } else { app.source_playback.clock.speed };
-             if let Some(ready) = app.frames.async_playback_picture(key, speed) {
-                 asked.push(ready);
+@@ -95,7 +95,7 @@
+     } else {
+         app.frames.request(key, rate.tick_of(frame), scale, &project, 0);
+     }
+-    let asked = asked_with_coherent(app, prefix, key, playing, speed, cfg!(target_arch = "wasm32"));
++    let asked = asked_with_coherent(app, prefix, key, playing, speed, crate::frames::coherent_playback(&project));
+     let tex_name = if channel {
+         format!("monitor-{prefix}-{display:?}")
+     } else if grid {

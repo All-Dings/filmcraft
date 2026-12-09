@@ -1,7 +1,5 @@
-Index: filmcraft/crates/ui-egui/src/frames.rs
-===================================================================
---- filmcraft.orig/crates/ui-egui/src/frames.rs	2026-11-04 05:41:03.947994772 +0100
-+++ filmcraft/crates/ui-egui/src/frames.rs	2026-11-04 21:18:00.817637994 +0100
+--- a/crates/ui-egui/src/frames.rs
++++ b/crates/ui-egui/src/frames.rs
 @@ -7,7 +7,7 @@
  //! Sequence frames inside a rendered segment come from its render preview instead of the live
  //! render (see `filmcraft_engine::previews`).
@@ -9,9 +7,9 @@ Index: filmcraft/crates/ui-egui/src/frames.rs
 -use std::cell::Cell;
 +use std::cell::{Cell, RefCell};
  use std::collections::{HashMap, VecDeque};
- use std::sync::atomic::{AtomicBool, Ordering};
- use std::sync::{Arc, Condvar, Mutex};
-@@ -153,6 +153,7 @@
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, PoisonError};
+@@ -159,6 +159,7 @@
  }
  
  struct Shared {
@@ -19,21 +17,18 @@ Index: filmcraft/crates/ui-egui/src/frames.rs
      queue: Mutex<VecDeque<Job>>,
      cv: Condvar,
      done: Mutex<Cache>,
-@@ -275,6 +276,7 @@
+@@ -314,6 +315,7 @@
  }
  
  thread_local! {
 +    static SOURCE_READS: RefCell<SourceReads> = RefCell::new(SourceReads::default());
      /// (wall, cpu) spent in source `video_frame` calls by this worker during the current job.
      static SOURCE_TIME: Cell<(Duration, Duration)> = const { Cell::new((Duration::ZERO, Duration::ZERO)) };
-     /// This worker is profiling the current job (thread CPU of source calls is measured).
-@@ -295,13 +297,49 @@
- }
+     /// The source item whose single fetch took longest during the current job, and that time.
+@@ -351,15 +353,52 @@
+ /// A media source of `item` that times its `video_frame` calls (see [`JobRecord::source_wall`]).
+ struct TimedSource(filmcraft_media::SharedSource, ItemId);
  
- /// A media source that times its `video_frame` calls (see [`JobRecord::source_wall`]).
--struct TimedSource(filmcraft_media::SharedSource);
-+struct TimedSource(filmcraft_media::SharedSource, ItemId);
-+
 +/// The actual media demands of one completed frame, including hits in source caches.
 +#[derive(Clone, Debug, Default)]
 +pub struct SourceReads {
@@ -56,38 +51,34 @@ Index: filmcraft/crates/ui-egui/src/frames.rs
 +}
 +
 +fn remember_source_reads(sh: &Shared, key: FrameKey, preview: bool) {
-+    if !matches!(key.target, Target::Sequence(_) | Target::SequencePlan(_) | Target::SequenceLive(_)) {
++    if !matches!(key.target, Target::Sequence(_) | Target::SequencePlan(..) | Target::SequenceLive(_)) {
 +        return;
 +    }
 +    let mut reads = SOURCE_READS.with(|s| s.borrow().clone());
 +    reads.preview = preview;
-+    let mut cache = sh.source_reads.lock().unwrap_or_else(|e| e.into_inner());
++    let mut cache = sh.source_reads.lock().unwrap_or_else(PoisonError::into_inner);
 +    cache.retain(|(k, _)| *k != key);
 +    if cache.len() >= 256 {
 +        cache.pop_front();
 +    }
 +    cache.push_back((key, reads));
 +}
- 
++
  impl filmcraft_media::MediaSource for TimedSource {
      fn info(&self) -> &filmcraft_media::MediaInfo {
          self.0.info()
      }
      fn video_frame(&self, req: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
 +        SOURCE_READS.with(|s| s.borrow_mut().record(self.1, req.time));
-         timed_source(|| self.0.video_frame(req))
+         timed_source_of(Some(self.1), || self.0.video_frame(req))
+     }
+     /// The inner source's unturned frame, timed like [`Self::video_frame`].
+     fn video_frame_unturned(&self, req: filmcraft_media::FrameRequest) -> filmcraft_media::Result<(Arc<filmcraft_frame::VideoFrame>, u8)> {
++        SOURCE_READS.with(|s| s.borrow_mut().record(self.1, req.time));
+         timed_source(|| self.0.video_frame_unturned(req))
      }
      fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
-@@ -321,7 +359,7 @@
- impl filmcraft_render::SourceProvider for JobProvider {
-     fn source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
-         let s = self.inner.pool.monitor_source(item, self.inner.source(item)?);
--        Some(Arc::new(TimedSource(s)))
-+        Some(Arc::new(TimedSource(s, item)))
-     }
- }
- 
-@@ -469,6 +507,7 @@
+@@ -634,6 +673,7 @@
  
      pub fn new(pool: Arc<MediaPool>, services: Arc<dyn Services>, previews: Arc<PreviewStore>, workers: usize) -> Self {
          let shared = Arc::new(Shared {
@@ -95,44 +86,44 @@ Index: filmcraft/crates/ui-egui/src/frames.rs
              queue: Mutex::new(VecDeque::new()),
              cv: Condvar::new(),
              done: Mutex::new(Cache { map: HashMap::new(), bytes: 0, budget: 768 << 20, clock: 0 }),
-@@ -500,6 +539,11 @@
+@@ -668,6 +708,11 @@
          std::thread::available_parallelism().map(|n| n.get().clamp(2, 6)).unwrap_or(3)
      }
  
 +    /// None means the trace has expired; callers must not guess from newer requests.
 +    pub fn source_reads(&self, key: FrameKey) -> Option<SourceReads> {
-+        self.shared.source_reads.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key).map(|(_, r)| r.clone())
++        self.shared.source_reads.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, r)| r.clone())
 +    }
 +
      pub fn set_context(&self, ctx: &egui::Context) {
-         let mut g = self.repaint.lock().unwrap_or_else(|e| e.into_inner());
+         let mut g = self.repaint.lock().unwrap_or_else(PoisonError::into_inner);
          if g.is_none() {
-@@ -911,6 +955,7 @@
-     let profiling = sh.profiling.load(Ordering::Relaxed);
+@@ -1274,6 +1319,7 @@
      let (started, cpu0) = (Instant::now(), if profiling { thread_cpu_time().unwrap_or_default() } else { Duration::ZERO });
      SOURCE_TIME.with(|s| s.set((Duration::ZERO, Duration::ZERO)));
+     SLOWEST_SOURCE.with(|s| s.set(None));
 +    SOURCE_READS.with(|s| *s.borrow_mut() = SourceReads::default());
      PROFILING.with(|p| p.set(profiling));
      // A cancelled job may have missed layers (its source gave up): its result is not cached.
      // A job whose media bytes were still loading (web) rendered with missing layers: like a
-@@ -927,6 +972,7 @@
+@@ -1290,6 +1336,7 @@
                          if !job.cancel.load(Ordering::Relaxed) && !loading {
                              // Convert texels for upload here, not on the UI thread when the frame is shown.
-                             let prepared = filmcraft_gpu::prepare(&plan);
+                             let prepared = filmcraft_gpu::prepare_with(&plan, sh.raw16.load(Ordering::Relaxed));
 +                            remember_source_reads(sh, job.key, pv);
-                             sh.plans.lock().unwrap_or_else(|e| e.into_inner()).insert(job.key, GpuPlan { plan, prepared });
+                             sh.plans.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, GpuPlan { plan, prepared });
                          }
                          pv
-@@ -934,6 +980,7 @@
+@@ -1297,6 +1344,7 @@
                          let (img, pv) = render_job(job, pool, services, previews);
                          loading = filmcraft_media::pending::take();
                          if !job.cancel.load(Ordering::Relaxed) && !loading {
 +                            remember_source_reads(sh, job.key, pv);
-                             sh.done.lock().unwrap_or_else(|e| e.into_inner()).insert(job.key, Arc::new(img));
+                             sh.done.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, Arc::new(img));
                          }
                          pv
-@@ -1074,6 +1121,20 @@
-     use filmcraft_project::ItemId;
+@@ -1536,6 +1584,20 @@
+     }
  
      #[test]
 +    fn source_reads_keep_distinct_times_and_bound_work() {
@@ -152,18 +143,16 @@ Index: filmcraft/crates/ui-egui/src/frames.rs
      fn only_item_thumbnails_are_background_work() {
          let item = Target::Item(ItemId(1));
          // thumbnails (50) and the Media Browser (40)
-Index: filmcraft/crates/ui-egui/src/perf.rs
-===================================================================
---- filmcraft.orig/crates/ui-egui/src/perf.rs	2026-10-18 23:17:15.300703807 +0200
-+++ filmcraft/crates/ui-egui/src/perf.rs	2026-11-04 21:28:28.019758171 +0100
-@@ -46,6 +46,33 @@
+--- a/crates/ui-egui/src/perf.rs
++++ b/crates/ui-egui/src/perf.rs
+@@ -48,6 +48,33 @@
          "projectRevision": app.session.revision,
          "playheadFrame": app.session.active_sequence().map(|q| q.settings.frame_rate.frame_at(app.session.playhead())),
      });
 +    // Bind provenance to the picture actually shown, never to the last decoder request.
 +    if let Some(key) = app.program_picture()
 +        && key.revision == app.session.revision
-+        && let crate::frames::Target::Sequence(seq) | crate::frames::Target::SequencePlan(seq) | crate::frames::Target::SequenceLive(seq) = key.target
++        && let crate::frames::Target::Sequence(seq) | crate::frames::Target::SequencePlan(seq, _) | crate::frames::Target::SequenceLive(seq) = key.target
 +        && app.session.state.active_sequence == Some(seq)
 +        && let Some(q) = app.session.project.sequence(seq)
 +    {
@@ -190,10 +179,8 @@ Index: filmcraft/crates/ui-egui/src/perf.rs
      v["ui"] = json!({"fps": app.fps, "frameMs": if app.fps > 0.0 { 1000.0 / app.fps as f64 } else { 0.0 }});
      v["process"] = json!({"cpuS": crate::frames::process_cpu_time().map(|d| d.as_secs_f64())});
      v
-Index: filmcraft/docs/all-dings-addons.md
-===================================================================
---- filmcraft.orig/docs/all-dings-addons.md	2026-11-04 19:00:17.087402634 +0100
-+++ filmcraft/docs/all-dings-addons.md	2026-11-04 21:17:43.790317873 +0100
+--- a/docs/all-dings-addons.md
++++ b/docs/all-dings-addons.md
 @@ -60,3 +60,15 @@
  All-Dings keeps Channel graphs, RCZ decoding, canonical measurement time and
  PNG decoding in its adapter. FilmCraft only sees its ordinary media interface;
@@ -210,11 +197,9 @@ Index: filmcraft/docs/all-dings-addons.md
 +source provenance. Cancelled and still-loading jobs never publish a trace.
 +ArtCraft uses this read-only information only on explicit user request to copy
 +a paused, current picture's source positions back into its Channel builder.
-Index: filmcraft/crates/ui-egui/tests/it/perf_ui.rs
-===================================================================
---- filmcraft.orig/crates/ui-egui/tests/it/perf_ui.rs	2026-10-26 02:05:50.569109126 +0100
-+++ filmcraft/crates/ui-egui/tests/it/perf_ui.rs	2026-11-04 21:25:12.609012302 +0100
-@@ -90,6 +90,26 @@
+--- a/crates/ui-egui/tests/it/perf_ui.rs
++++ b/crates/ui-egui/tests/it/perf_ui.rs
+@@ -59,6 +59,26 @@
  }
  
  #[test]

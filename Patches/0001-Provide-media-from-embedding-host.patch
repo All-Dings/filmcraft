@@ -8,23 +8,19 @@ web: Provide bounded media sources from an embedding host
 Original-All-Dings-Commit: f6b4a602d5c1a3d715a19676b5334a96476c6422
 
 ---
-diff --git a/apps/filmcraft-web/src/api.rs b/apps/filmcraft-web/src/api.rs
-index 6ef52477fcac0fca8e13090dc8d82dda0dd063e4..7da3b5502ebb0faaca54d97551c537dc9cf2a6e1 100644
 --- a/apps/filmcraft-web/src/api.rs
 +++ b/apps/filmcraft-web/src/api.rs
-@@ -212,6 +212,7 @@ pub fn install() -> Result<(), JsValue> {
+@@ -205,6 +205,7 @@
          })
          .into_js_value(),
      )?;
 +    crate::host_media::install(&obj)?;
-     let w = web_sys::window().ok_or("no window")?;
-     js_sys::Reflect::set(&w, &"filmcraft".into(), &obj)?;
      Ok(())
-diff --git a/apps/filmcraft-web/src/fs.rs b/apps/filmcraft-web/src/fs.rs
-index d7ec9072f2efe98e6316dcebf1ef536fe6429835..6723cebf6896e9e335d71ed5ac5df16e9820a239 100644
+ }
+ 
 --- a/apps/filmcraft-web/src/fs.rs
 +++ b/apps/filmcraft-web/src/fs.rs
-@@ -39,7 +39,7 @@ enum Entry {
+@@ -39,7 +39,7 @@
  #[derive(Default)]
  struct Fs {
      entries: HashMap<String, Entry>,
@@ -33,7 +29,7 @@ index d7ec9072f2efe98e6316dcebf1ef536fe6429835..6723cebf6896e9e335d71ed5ac5df16e
      next_id: u32,
      chunks: HashMap<(u32, u64), (Arc<[u8]>, u64)>,
      bytes: usize,
-@@ -74,7 +74,11 @@ fn file_name(path: &str) -> &str {
+@@ -74,7 +74,11 @@
  /// Register a browser `File` (or named `Blob`) at an unused virtual path; collisions get numbered names.
  /// Name + size do not identify content: replacing an occupied path changes every project item referencing it.
  pub fn register_blob(name: &str, blob: web_sys::Blob) -> String {
@@ -46,7 +42,7 @@ index d7ec9072f2efe98e6316dcebf1ef536fe6429835..6723cebf6896e9e335d71ed5ac5df16e
      let clean: String = name.chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
      FS.with(|fs| {
          let mut fs = fs.borrow_mut();
-@@ -126,7 +130,7 @@ pub fn blob(path: &str) -> Option<web_sys::Blob> {
+@@ -136,7 +140,7 @@
      FS.with(|fs| {
          let fs = fs.borrow();
          match fs.entries.get(path)? {
@@ -55,7 +51,7 @@ index d7ec9072f2efe98e6316dcebf1ef536fe6429835..6723cebf6896e9e335d71ed5ac5df16e
              Entry::Mem(b) => bytes_to_blob(b, "application/octet-stream").ok(),
          }
      })
-@@ -215,14 +219,10 @@ fn request(id: u32, c: u64) {
+@@ -225,14 +229,10 @@
          Some(blob)
      });
      let Some(blob) = blob else { return };
@@ -72,9 +68,6 @@ index d7ec9072f2efe98e6316dcebf1ef536fe6429835..6723cebf6896e9e335d71ed5ac5df16e
          let wake = FS.with(|fs| {
              let mut fs = fs.borrow_mut();
              fs.inflight.remove(&(id, c));
-diff --git a/apps/filmcraft-web/src/host_media.rs b/apps/filmcraft-web/src/host_media.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..83b0719759eefcaad9ba16a1196774c28ec565d7
 --- /dev/null
 +++ b/apps/filmcraft-web/src/host_media.rs
 @@ -0,0 +1,96 @@
@@ -174,9 +167,6 @@ index 0000000000000000000000000000000000000000..83b0719759eefcaad9ba16a1196774c2
 +    });
 +    js_sys::Reflect::set(obj, &"provideMedia".into(), &function.into_js_value()).map(|_| ())
 +}
-diff --git a/apps/filmcraft-web/src/host_source.rs b/apps/filmcraft-web/src/host_source.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..d7fa63c1379ec20af47b63b2ee4c11172f24731c
 --- /dev/null
 +++ b/apps/filmcraft-web/src/host_source.rs
 @@ -0,0 +1,47 @@
@@ -227,11 +217,9 @@ index 0000000000000000000000000000000000000000..d7fa63c1379ec20af47b63b2ee4c1117
 +        Ok(bytes.to_vec())
 +    }
 +}
-diff --git a/apps/filmcraft-web/src/import.rs b/apps/filmcraft-web/src/import.rs
-index a075f9a93f97589cd03707f0987ed9dbf0e3e15f..6b242e95c9912fb76eebf3341ad132aaa1533832 100644
 --- a/apps/filmcraft-web/src/import.rs
 +++ b/apps/filmcraft-web/src/import.rs
-@@ -36,7 +36,7 @@ fn be32(b: &[u8]) -> u64 {
+@@ -36,7 +36,7 @@
  }
  
  /// Load what opening the file will read first: the container index.
@@ -240,21 +228,17 @@ index a075f9a93f97589cd03707f0987ed9dbf0e3e15f..6b242e95c9912fb76eebf3341ad132aa
      let head_len = size.min(64 << 10);
      fs::prefetch(path, 0, head_len).await;
      let Ok(head) = fs::WebServices.read_range(path, 0, head_len as usize) else { return };
-diff --git a/apps/filmcraft-web/src/lib.rs b/apps/filmcraft-web/src/lib.rs
-index 21512ccc54116b15caad5f696c138468efb475dc..2b15b0fbddef451c93bbff3719d9fec9893e1148 100644
 --- a/apps/filmcraft-web/src/lib.rs
 +++ b/apps/filmcraft-web/src/lib.rs
-@@ -22,6 +22,8 @@ pub mod api;
- pub mod audio;
+@@ -23,6 +23,8 @@
  pub mod download_pacing;
  pub mod fs;
+ pub mod host;
 +mod host_media;
 +mod host_source;
+ pub mod hostmode;
  pub mod import;
  pub mod opfs;
- pub mod recovery;
-diff --git a/docs/all-dings-addons.md b/docs/all-dings-addons.md
-new file mode 100644
 --- /dev/null
 +++ b/docs/all-dings-addons.md
 @@ -0,0 +1,25 @@
