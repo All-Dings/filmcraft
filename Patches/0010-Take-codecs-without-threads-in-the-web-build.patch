@@ -1,0 +1,50 @@
+Subject: Take Codecs without Threads in the Web-Build
+
+Turn the Feature threads of craft-video on for every Target but wasm32. The
+Web-Build has no Threads, and the H.264 Encoder of craft-video builds a Pool
+of its own with that Feature: Every H.264 Export of the Web-App failed with
+"cannot build the 1-thread pool".
+
+The Workspace names craft-video without threads, and filmcraft-codecs adds
+the Feature for the native Targets. A native Build keeps its Features, and
+Cargo.lock stays as it is.
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -85,7 +85,7 @@
+ craft-media-source = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+ craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", default-features = false, features = ["aac-decode", "aac-encode", "rayon", "ac3-decode", "mpa-decode", "mp3-decode", "decode-native", "symphonia", "opus-decode", "flac-encode", "mp3-encode"] }
+ # The video codecs (including H.264 encode, APV encode, ProRes, DNxHD / DNxHR and decoders), on the same commit as craft-media.
+-craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", features = ["h264-decode", "h264-encode", "hevc-decode", "vp9-decode", "av1-decode", "vp8-decode", "mpeg2", "apv", "prores", "dnx", "threads"] }
++craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248", features = ["h264-decode", "h264-encode", "hevc-decode", "vp9-decode", "av1-decode", "vp8-decode", "mpeg2", "apv", "prores", "dnx"] }
+ # Exact time, EDL / ALE and the interchange report; serde for the project file's time fields.
+ craft-timeline = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+ craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "a4db799563c9ccd7217e1731ec34c58f6ba57248" }
+--- a/crates/codecs/Cargo.toml
++++ b/crates/codecs/Cargo.toml
+@@ -30,6 +30,11 @@
+ # Bootstrap audio decoding (MPL-2.0, used unmodified); replaced by own decoders over time.
+ symphonia = { version = "0.5.5", default-features = false, features = ["aac", "mp1", "mp2", "mp3", "flac", "alac", "pcm", "wav", "aiff", "ogg", "vorbis", "isomp4"] }
+ 
++# The codecs decode and encode across worker threads. A wasm build has no threads, and a codec
++# that builds a pool of its own fails there, so the web build takes the codecs without them.
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++craft-video = { workspace = true, features = ["threads"] }
++
+ [dev-dependencies]
+ filmcraft-testkit = { workspace = true }
+ serde_json = { workspace = true }
+--- a/docs/all-dings-addons.md
++++ b/docs/all-dings-addons.md
+@@ -151,3 +151,12 @@
+ Reopening a project in another launch requires its host to reconstruct the
+ sources and replace the temporary file paths before opening it in FilmCraft.
+ The native reader has no application-specific recipe or reference schema.
++
++## Codecs without threads in the web build
++
++The web build is single-threaded (web.md, Threads). `craft-video` with its feature `threads`
++builds a pool of its own for the H.264 encoder, and a wasm build without threads cannot build
++one: every H.264 export failed there with `cannot build the 1-thread pool`. So the workspace
++names `craft-video` without `threads`, and `filmcraft-codecs` turns the feature on for every
++target but `wasm32`. A native build has the same features as before. In the web build the
++codecs run on the one thread, as `rayon` does there.
