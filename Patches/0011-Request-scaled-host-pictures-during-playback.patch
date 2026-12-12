@@ -1,0 +1,760 @@
+Subject: Request scaled Host Pictures during native Playback
+
+Pass the Scale of each Clip to a Host, that offers a Preview. Check the
+returned Raster against the Size of the Source and keep its Geometry.
+Keep the Pictures of Playback separate in the Monitor, so a Stop, a Step
+and an Export get an exact Picture. The Web Transport stays unchanged.
+
+--- a/apps/filmcraft/src/host_frames.rs
++++ b/apps/filmcraft/src/host_frames.rs
+@@ -32,6 +32,8 @@
+     Describe,
+     /// One picture at exact media ticks.
+     Frame(i64),
++    /// One picture at the same exact time, at least this wide.
++    Preview(i64, u32),
+     /// `count` samples of the sound from sample `first` on.
+     Sound(u64, u64),
+ }
+@@ -81,6 +83,7 @@
+         let deadline = Instant::now() + TIMEOUT;
+         let request = match method {
+             Method::Frame(t) => json!({"token": self.token, "source": source, "method": "frame", "time": t.to_string()}),
++            Method::Preview(t, width) => json!({"token": self.token, "source": source, "method": "preview", "time": t.to_string(), "width": width}),
+             Method::Sound(first, count) => json!({"token": self.token, "source": source, "method": "sound", "first": first, "count": count}),
+             Method::Describe => json!({"token": self.token, "source": source, "method": "describe"}),
+         };
+@@ -123,7 +126,8 @@
+     fn source(&self, id: &str) -> Result<Source> {
+         let (response, _) = self.request(id, Method::Describe)?;
+         let info: MediaInfo = serde_json::from_value(response["info"].clone()).map_err(error)?;
+-        let source = Source::new(self.clone(), id, info)?;
++        let mut source = Source::new(self.clone(), id, info)?;
++        source.preview = response["preview"] == true;
+         if let Some(sound) = &source.sound {
+             // Without the reader the sound still plays: every read then fetches its own blocks.
+             let sound = sound.clone();
+@@ -263,6 +267,8 @@
+     host: Host,
+     id: String,
+     info: MediaInfo,
++    /// Negotiated per source. Old hosts only understand full-size frames.
++    preview: bool,
+     sound: Option<Arc<Sound>>,
+ }
+ impl Source {
+@@ -302,7 +308,7 @@
+                 wake: Condvar::new(),
+             })
+         });
+-        Ok(Self { host, id: id.into(), info, sound })
++        Ok(Self { host, id: id.into(), info, preview: false, sound })
+     }
+ }
+ impl Drop for Source {
+@@ -323,8 +329,17 @@
+         if request.time.0 < 0 || request.time >= self.info.duration {
+             return Err(error("frame outside source interval"));
+         }
+-        let size = u64::from(v.width) * u64::from(v.height) * 4;
+-        let (header, mut reader) = self.host.request(&self.id, Method::Frame(request.time.0))?;
++        // A reduced scale alone is not consent to use a preview. Export, stills
++        // and thumbnails can also ask for smaller pictures.
++        let wanted = if self.preview && filmcraft_media::cancel::host_preview() && request.scale > 0.0 && request.scale < 1.0 {
++            ((v.width as f32 * request.scale).ceil() as u32).clamp(1, v.width)
++        } else {
++            v.width
++        };
++        let method = if wanted < v.width { Method::Preview(request.time.0, wanted) } else { Method::Frame(request.time.0) };
++        let (header, mut reader) = self.host.request(&self.id, method)?;
++        let (width, height) = if wanted < v.width { preview_size(&header, wanted, v.width, v.height)? } else { (v.width, v.height) };
++        let size = u64::from(width) * u64::from(height) * 4;
+         if header["bytes"].as_u64() != Some(size) || header["time"].as_str() != Some(&request.time.0.to_string()) {
+             return Err(error("incorrect frame time or byte count"));
+         }
+@@ -333,7 +348,7 @@
+         if filmcraft_media::cancel::cancelled() {
+             return Err(MediaError::Cancelled);
+         }
+-        Ok(Arc::new(VideoFrame::rgba8(v.width, v.height, pixels).with_pts(request.time)))
++        Ok(Arc::new(VideoFrame::rgba8(width, height, pixels).with_pts(request.time)))
+     }
+ 
+     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer> {
+@@ -383,6 +398,22 @@
+     }
+ }
+ 
++/// The host can return a larger raster, including the original. Bound both
++/// dimensions before multiplying. The description caps each side at 8192.
++fn preview_size(header: &Value, wanted: u32, full_width: u32, full_height: u32) -> Result<(u32, u32)> {
++    let dimension = |name: &str| header[name].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| error("invalid preview dimension"));
++    let width = dimension("width")?;
++    let height = dimension("height")?;
++    if !(wanted..=full_width).contains(&width)
++        || !(1..=full_height).contains(&height)
++        || (width == full_width && height != full_height)
++        || (height * full_width).abs_diff(width * full_height) > full_width
++    {
++        return Err(error("incorrect preview size"));
++    }
++    Ok((width, height))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -464,6 +495,137 @@
+     }
+ 
+     #[test]
++    fn preview_is_negotiated_per_source_and_only_for_smaller_playback_reads() {
++        use filmcraft_media::cancel::with_host_preview;
++
++        let mut description = info();
++        description["video"]["width"] = json!(7);
++        description["video"]["height"] = json!(4);
++        let full = || (json!({"ok":true,"time":"37","bytes":112}), vec![255; 112]);
++        let (host, worker) = host(vec![
++            (json!({"ok":true,"info":description,"preview":true}), vec![]),
++            (json!({"ok":true,"time":"37","width":4,"height":2,"bytes":32}), vec![255; 32]),
++            (json!({"ok":true,"time":"37","width":5,"height":3,"bytes":60}), vec![255; 60]),
++            (json!({"ok":true,"time":"37","width":7,"height":4,"bytes":112}), vec![255; 112]),
++            full(),
++            full(),
++            (json!({"ok":true,"info":description}), vec![]),
++            full(),
++        ]);
++        let source = host.source("scaled").unwrap();
++        let req = FrameRequest { time: Tick(37), scale: 0.5 };
++        with_host_preview(true, || {
++            for expected in [(4, 2), (5, 3), (7, 4)] {
++                let f = source.video_frame(req).unwrap();
++                assert_eq!((f.width, f.height), expected);
++                assert_eq!(f.pts, req.time);
++                assert_eq!(source.info().video.as_ref().unwrap().width, 7);
++            }
++            // Rounding up leaves no saving here.
++            source.video_frame(FrameRequest { scale: 0.99, ..req }).unwrap();
++        });
++        assert_eq!(source.video_frame(req).unwrap().width, 7, "paused at the same tick and scale");
++        let old = host.source("legacy").unwrap();
++        with_host_preview(true, || old.video_frame(req)).unwrap();
++        let requests = worker.join().unwrap();
++        for r in &requests[1..4] {
++            assert_eq!(r, &json!({"method":"preview","time":"37","width":4,"source":"scaled","token":"a".repeat(64)}));
++        }
++        for r in [&requests[4], &requests[5], &requests[7]] {
++            assert_eq!(r["method"], "frame");
++            assert!(r.get("width").is_none());
++        }
++    }
++
++    #[test]
++    fn stopping_on_a_cached_playback_picture_reads_the_original_for_cpu_and_gpu() {
++        use filmcraft_project::{ItemKind, Label, MediaClip, MediaRef, Project, SequenceSettings, TrackKind};
++        use filmcraft_render::plan::DeviceCaps;
++        use filmcraft_time::{FrameRate, TimeRange};
++        use filmcraft_ui_egui::frames::{FrameKey, FrameServer, Target};
++
++        let rate = FrameRate::new(30, 1);
++        let mut description = info();
++        description["duration"] = json!(TICKS_PER_SECOND);
++        description["video"]["width"] = json!(8);
++        description["video"]["height"] = json!(4);
++        let preview = || (json!({"ok":true,"time":"0","width":4,"height":2,"bytes":32}), vec![255; 32]);
++        let full = || (json!({"ok":true,"time":"0","bytes":128}), vec![255; 128]);
++        let (host, worker) = host(vec![(json!({"ok":true,"info":description,"preview":true}), vec![]), preview(), full(), preview(), full()]);
++        let source = host.source("scaled").unwrap();
++        let mut project = Project::new("Playback");
++        let clip = MediaClip {
++            media: MediaRef::File { path: "test.fcframes".into() },
++            info: source.info().clone(),
++            interpret: Default::default(),
++            mark_in: None,
++            mark_out: None,
++            markers: vec![],
++            offline: false,
++            proxy: None,
++            identity: None,
++        };
++        let item = project.add_item("host", Label::Iris, ItemKind::Media(Box::new(clip)), None);
++        let seq = project.new_sequence("s", SequenceSettings { width: 8, height: 4, frame_rate: rate, ..Default::default() }, 1, 0, None);
++        let track_item = project.make_track_item(item, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, rate.tick_of(30)), rate).unwrap();
++        project.sequence_mut(seq).unwrap().video_tracks[0].items.push(track_item);
++        let project = Arc::new(project);
++        let s = filmcraft_engine::Session::default();
++        s.media.insert(item, Arc::new(source));
++        let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
++        let wait = |key| {
++            let deadline = Instant::now() + TIMEOUT;
++            while !server.is_ready(&key) {
++                assert!(Instant::now() < deadline, "waiting for {key:?}");
++                std::thread::sleep(Duration::from_millis(5));
++            }
++        };
++        for target in [Target::Sequence(seq), Target::SequencePlan(seq, DeviceCaps::ALL)] {
++            let playing = FrameKey { target, frame: 0, size: 500, revision: 1, draft: false, host_preview: true };
++            server.schedule_playback(playing, rate, 0.5, &project, 1.0, true);
++            wait(playing);
++            server.stop_prefetch();
++            let paused = FrameKey { host_preview: false, ..playing };
++            assert!(!server.is_ready(&paused));
++            assert_eq!(server.async_playback_picture(paused, 1.0), None);
++            server.request(paused, Tick::ZERO, 0.5, &project, 0);
++            wait(paused);
++            if let Some(plan) = server.get_plan(&playing) {
++                assert!(plan.plan.source_bytes() < server.get_plan(&paused).unwrap().plan.source_bytes());
++            } else {
++                assert_eq!(server.get(&playing).unwrap().px, server.get(&paused).unwrap().px);
++            }
++        }
++        assert_eq!(
++            worker.join().unwrap().iter().map(|r| r["method"].as_str().unwrap()).collect::<Vec<_>>(),
++            ["describe", "preview", "frame", "preview", "frame"]
++        );
++    }
++
++    #[test]
++    fn rejects_invalid_preview_rasters_before_using_their_pixels() {
++        let mut description = info();
++        description["video"]["width"] = json!(8);
++        description["video"]["height"] = json!(4);
++        for (width, height) in [(0, 0), (3, 2), (4, 0), (4, 4), (8, 3), (9, 4), (4, i64::MAX), (i64::MAX, 1)] {
++            assert!(preview_size(&json!({"width":width,"height":height}), 4, 8, 4).is_err());
++        }
++        for (header, bytes) in [
++            (json!({"ok":true,"time":"37","bytes":32}), 32),
++            (json!({"ok":true,"time":"37","width":4.5,"height":2,"bytes":32}), 32),
++            (json!({"ok":true,"time":"38","width":4,"height":2,"bytes":32}), 32),
++            (json!({"ok":true,"time":"37","width":4,"height":2,"bytes":128}), 128),
++            (json!({"ok":true,"time":"37","width":4,"height":2,"bytes":32}), 31),
++        ] {
++            let (host, worker) = host(vec![(json!({"ok":true,"info":description,"preview":true}), vec![]), (header, vec![0; bytes])]);
++            let source = host.source("x").unwrap();
++            let req = FrameRequest { time: Tick(37), scale: 0.5 };
++            assert!(filmcraft_media::cancel::with_host_preview(true, || source.video_frame(req)).is_err());
++            worker.join().unwrap();
++        }
++    }
++
++    #[test]
+     fn temporary_backpressure_retries_the_same_frame() {
+         let (host, worker) = host(vec![(json!({"ok":false,"busy":true}), vec![]), (json!({"ok":true,"time":"37","bytes":8}), vec![255; 8])]);
+         let source = Source::new(host, "test-source", serde_json::from_value(info()).unwrap()).unwrap();
+--- a/crates/media/src/cancel.rs
++++ b/crates/media/src/cancel.rs
+@@ -14,6 +14,9 @@
+ //! shortcuts that only change pictures nothing references (H.264: no deblocking of non-reference
+ //! pictures). Never set for exports, renders or a frame shown while paused.
+ //!
++//! [`with_host_preview`] permits a host source to supply a smaller picture during
++//! monitor playback, independently of the decoder's draft setting.
++//!
+ //! [`with_background`] marks work nobody waits on interactively (thumbnails of the Project panel,
+ //! the Media Browser and the timeline): sources should not keep expensive state, such as a
+ //! frame-threaded 4K decoder, for it once it is done.
+@@ -28,6 +31,7 @@
+ thread_local! {
+     static CATCH_UP: Cell<Option<Tick>> = const { Cell::new(None) };
+     static DRAFT: Cell<bool> = const { Cell::new(false) };
++    static HOST_PREVIEW: Cell<bool> = const { Cell::new(false) };
+     static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+@@ -67,6 +71,24 @@
+     DRAFT.with(Cell::get)
+ }
+ 
++/// Scope the host preview hint to this monitor job. In particular a panic must
++/// not leave a worker using reduced host pictures on its next, paused request.
++pub fn with_host_preview<R>(on: bool, f: impl FnOnce() -> R) -> R {
++    struct Restore(bool);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            HOST_PREVIEW.with(|c| c.set(self.0));
++        }
++    }
++    let _restore = Restore(HOST_PREVIEW.with(|c| c.replace(on)));
++    f()
++}
++
++/// Whether host sources may supply reduced rasters for this monitor playback job.
++pub fn host_preview() -> bool {
++    HOST_PREVIEW.with(Cell::get)
++}
++
+ /// Run `f` with the catch-up hint `margin` (restoring the previous one after): frames shown more
+ /// than `margin` before the requested time are late (`Some(Tick::ZERO)`: everything before it).
+ /// The margin is measured in media time at normal speed; a wrong guess (a sped-up or reversed
+@@ -84,19 +106,20 @@
+ }
+ 
+ /// The hints of the work running on this thread ([`with_cancel`], [`with_catch_up`],
+-/// [`with_draft`], [`with_background`]), to carry them to another thread doing part of that work.
++/// [`with_draft`], [`with_host_preview`], [`with_background`]), to carry them to another thread doing part of that work.
+ #[derive(Clone, Default)]
+ pub struct Context {
+     cancel: shared::Context,
+     catch_up: Option<Tick>,
+     draft: bool,
++    host_preview: bool,
+     background: bool,
+ }
+ 
+ impl Context {
+     /// This thread's hints.
+     pub fn current() -> Self {
+-        Context { cancel: shared::Context::current(), catch_up: catch_up(), draft: draft(), background: background() }
++        Context { cancel: shared::Context::current(), catch_up: catch_up(), draft: draft(), host_preview: host_preview(), background: background() }
+     }
+ 
+     /// Run `f` with these hints, restoring this thread's however `f` ends (a pool thread must
+@@ -119,7 +142,7 @@
+             draft: DRAFT.with(|c| c.replace(self.draft)),
+             background: BACKGROUND.with(|c| c.replace(self.background)),
+         };
+-        self.cancel.run(f)
++        with_host_preview(self.host_preview, || self.cancel.run(f))
+     }
+ }
+ 
+@@ -146,6 +169,23 @@
+     }
+ 
+     #[test]
++    fn only_playback_workers_inherit_the_host_preview_hint() {
++        let ctx = with_host_preview(true, Context::current);
++        assert!(!host_preview());
++        std::thread::spawn(move || {
++            ctx.run(|| {
++                assert!(host_preview());
++                assert!(!draft());
++            });
++            assert!(!host_preview());
++            let _ = std::panic::catch_unwind(|| with_host_preview(true, || panic!("job")));
++            assert!(!host_preview());
++        })
++        .join()
++        .unwrap();
++    }
++
++    #[test]
+     fn flag_is_scoped_to_the_closure() {
+         let flag = Arc::new(AtomicBool::new(false));
+         assert!(!cancelled());
+--- a/crates/ui-egui/examples/bench/playback.rs
++++ b/crates/ui-egui/examples/bench/playback.rs
+@@ -275,7 +275,7 @@
+         let last_frame = rate.frame_at(q.duration()) - 1;
+         let t_pre = Instant::now();
+         loop {
+-            let key = FrameKey { target, frame: first, size, revision: s.revision, draft: self.draft };
++            let key = FrameKey { target, frame: first, size, revision: s.revision, draft: self.draft, host_preview: false };
+             self.server.schedule_playback(key, rate, scale, &project, 1.0, true);
+             let exact = display.refresh(&self.server, key);
+             meter.refresh(first, exact);
+@@ -297,7 +297,7 @@
+             }
+             frame = rate.frame_at(t);
+             due_at.entry(frame).or_insert(now);
+-            let key = FrameKey { target, frame, size, revision: s.revision, draft: self.draft };
++            let key = FrameKey { target, frame, size, revision: s.revision, draft: self.draft, host_preview: false };
+             self.server.schedule_playback(key, rate, scale, &project, 1.0, false);
+             let exact = display.refresh(&self.server, key);
+             meter.refresh(frame, exact);
+@@ -395,7 +395,7 @@
+             rng ^= rng >> 7;
+             rng ^= rng << 17;
+             let frame = (rng % frames as u64) as i64;
+-            let key = FrameKey { target, frame, size, revision: s.revision, draft: false };
++            let key = FrameKey { target, frame, size, revision: s.revision, draft: false, host_preview: false };
+             let start = Instant::now();
+             rep.due += 1;
+             loop {
+@@ -472,7 +472,7 @@
+         };
+         for _ in 0..seeks {
+             let frame = (next() % frames as u64) as i64;
+-            let key = FrameKey { target, frame, size, revision: s.revision, draft: false };
++            let key = FrameKey { target, frame, size, revision: s.revision, draft: false, host_preview: false };
+             match wait(display, key, Instant::now()) {
+                 Some(l) => rep.seek_ms.push(l),
+                 None => rep.timeouts += 1,
+@@ -481,7 +481,7 @@
+         for _ in 0..drags {
+             let from = (next() % (frames - drag_frames).max(1) as u64) as i64;
+             for f in from..from + drag_frames {
+-                let key = FrameKey { target, frame: f.min(frames - 1), size, revision: s.revision, draft: false };
++                let key = FrameKey { target, frame: f.min(frames - 1), size, revision: s.revision, draft: false, host_preview: false };
+                 self.server.request(key, rate.tick_of(key.frame), scale, &project, 0);
+                 if display.refresh(&self.server, key) {
+                     rep.drag_shown += 1;
+@@ -489,7 +489,7 @@
+                 rep.drag_steps += 1;
+                 std::thread::sleep(period);
+             }
+-            let key = FrameKey { target, frame: (from + drag_frames).min(frames - 1), size, revision: s.revision, draft: false };
++            let key = FrameKey { target, frame: (from + drag_frames).min(frames - 1), size, revision: s.revision, draft: false, host_preview: false };
+             match wait(display, key, Instant::now()) {
+                 Some(l) => rep.settle_ms.push(l),
+                 None => rep.timeouts += 1,
+--- a/crates/ui-egui/examples/thumb_burst.rs
++++ b/crates/ui-egui/examples/thumb_burst.rs
+@@ -67,7 +67,7 @@
+             }
+             h.finish()
+         };
+-        let key = FrameKey { target: Target::Item(id), frame: 0, size: 160, revision: rev, draft: false };
++        let key = FrameKey { target: Target::Item(id), frame: 0, size: 160, revision: rev, draft: false, host_preview: false };
+         server.request(key, rate.tick_of(0), 160.0 / width.max(1) as f32, &s.project.clone(), 50);
+         keys.push(key);
+     }
+--- a/crates/ui-egui/src/app/textures.rs
++++ b/crates/ui-egui/src/app/textures.rs
+@@ -103,7 +103,7 @@
+         let rate = pi.frame_rate();
+         let frame = rate.frame_at(t);
+         let rev = self.item_revision(item);
+-        let key = FrameKey { target: Target::Item(item), frame, size: width, revision: rev, draft: false };
++        let key = FrameKey { target: Target::Item(item), frame, size: width, revision: rev, draft: false, host_preview: false };
+         let name = format!("thumb-{}-{}-{}", item.0, frame, width);
+         if let Some(img) = self.frames.get(&key) {
+             let id = self.texture_for(ctx, &name, key, &img);
+--- a/crates/ui-egui/src/frames.rs
++++ b/crates/ui-egui/src/frames.rs
+@@ -69,12 +69,15 @@
+     /// ([`filmcraft_media::cancel::with_draft`]). Draft frames have their own keys, so a paused
+     /// monitor, an export or a render never shows one.
+     pub draft: bool,
++    /// Only native monitor playback may ask the host for a reduced raster.
++    /// Keep a paused picture distinct, even at the same time and output scale.
++    pub host_preview: bool,
+ }
+ 
+ /// Whether two keys are for one coherent picture of playback: the same target, size, revision
+-/// and draft mode, at any frame.
++/// and decode modes, at any frame.
+ fn same_picture(a: FrameKey, b: FrameKey) -> bool {
+-    a.target == b.target && a.size == b.size && a.revision == b.revision && a.draft == b.draft
++    FrameKey { frame: b.frame, ..a } == b
+ }
+ 
+ /// Host-produced pictures may take longer than a display interval. Finish a coherent
+@@ -1136,7 +1139,7 @@
+     /// The most recent cached frame for `target` at or before `frame` within `max_back` frames.
+     pub fn nearest(&self, target: Target, frame: i64, size: u32, revision: u64, max_back: i64) -> Option<Arc<Rgba>> {
+         for d in 0..=max_back {
+-            if let Some(v) = self.get(&FrameKey { target, frame: frame - d, size, revision, draft: false }) {
++            if let Some(v) = self.get(&FrameKey { target, frame: frame - d, size, revision, draft: false, host_preview: false }) {
+                 return Some(v);
+             }
+         }
+@@ -1353,7 +1356,8 @@
+             filmcraft_media::cancel::with_draft(job.key.draft, || {
+                 filmcraft_media::cancel::with_background(is_background(job), || {
+                     if let Target::SequencePlan(seq, caps) = job.key.target {
+-                        let (plan, pv) = plan_job(job, seq, caps, pool, services, previews);
++                        let (plan, pv) =
++                            filmcraft_media::cancel::with_host_preview(job.key.host_preview, || plan_job(job, seq, caps, pool, services, previews));
+                         loading = filmcraft_media::pending::take();
+                         if !job.cancel.load(Ordering::Relaxed) && !loading {
+                             // Convert texels for upload here, not on the UI thread when the frame is shown.
+@@ -1363,7 +1367,7 @@
+                         }
+                         pv
+                     } else {
+-                        let (img, pv) = render_job(job, pool, services, previews);
++                        let (img, pv) = filmcraft_media::cancel::with_host_preview(job.key.host_preview, || render_job(job, pool, services, previews));
+                         loading = filmcraft_media::pending::take();
+                         if !job.cancel.load(Ordering::Relaxed) && !loading {
+                             remember_source_reads(sh, job.key, pv);
+@@ -1532,7 +1536,7 @@
+ 
+     #[test]
+     fn a_request_replaces_only_its_own_views_older_frame() {
+-        let key = |frame, size| FrameKey { target: Target::Item(ItemId(1)), frame, size, revision: 0, draft: false };
++        let key = |frame, size| FrameKey { target: Target::Item(ItemId(1)), frame, size, revision: 0, draft: false, host_preview: false };
+         // the Trim Monitor at a cut inside one take: one item at one size in two pictures
+         assert!(!same_view((&key(120, 500), 2), (&key(119, 500), 1)), "the other picture's frame is kept");
+         assert!(same_view((&key(121, 500), 2), (&key(120, 500), 2)), "its own older frame is replaced");
+@@ -1553,7 +1557,7 @@
+         // stand-in entry in `in_flight` that no worker owns, so no decode can finish it first.
+         let s = filmcraft_engine::Session::default();
+         let fs = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
+-        let key = |frame| FrameKey { target: Target::Item(ItemId(1)), frame, size: 500, revision: 0, draft: false };
++        let key = |frame| FrameKey { target: Target::Item(ItemId(1)), frame, size: 500, revision: 0, draft: false, host_preview: false };
+         let running = Arc::new(AtomicBool::new(false));
+         fs.shared.in_flight.lock().unwrap().push((key(120), running.clone(), false, 1));
+         fs.request_in_view(key(121), Tick::ZERO, 1.0, &s.project, 2);
+@@ -1573,7 +1577,7 @@
+         // picture asks for that exact frame; then playback stops.
+         let s = filmcraft_engine::Session::default();
+         let fs = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
+-        let key = |frame| FrameKey { target: Target::Item(ItemId(1)), frame, size: 500, revision: 0, draft: false };
++        let key = |frame| FrameKey { target: Target::Item(ItemId(1)), frame, size: 500, revision: 0, draft: false, host_preview: false };
+         let prefetching = Arc::new(AtomicBool::new(false));
+         let other = Arc::new(AtomicBool::new(false));
+         fs.shared.in_flight.lock().unwrap().push((key(120), prefetching.clone(), true, 0));
+@@ -1595,7 +1599,7 @@
+         // outgoing one's last frame); a trim then moves one of them on while the other still waits.
+         let s = filmcraft_engine::Session::default();
+         let fs = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
+-        let key = |frame| FrameKey { target: Target::Item(ItemId(1)), frame, size: 500, revision: 0, draft: false };
++        let key = |frame| FrameKey { target: Target::Item(ItemId(1)), frame, size: 500, revision: 0, draft: false, host_preview: false };
+         let running = Arc::new(AtomicBool::new(false));
+         fs.shared.in_flight.lock().unwrap().push((key(120), running.clone(), false, 1));
+         fs.request_in_view(key(120), Tick::ZERO, 1.0, &s.project, 2);
+@@ -1615,7 +1619,7 @@
+         let media = project.items.values_mut().find_map(|item| item.as_media_mut()).unwrap();
+         media.media = filmcraft_project::MediaRef::File { path: "/test/source.fcframes".into() };
+         let server = FrameServer::new(session.media.clone(), session.services.clone(), session.previews.clone(), 1);
+-        let key = FrameKey { target: Target::Sequence(ItemId(1)), frame: 0, size: 500, revision: 1, draft: false };
++        let key = FrameKey { target: Target::Sequence(ItemId(1)), frame: 0, size: 500, revision: 1, draft: false, host_preview: false };
+         let cancel = Arc::new(AtomicBool::new(false));
+         server.shared.in_flight.lock().unwrap().push((key, cancel.clone(), true, 0));
+         let rate = filmcraft_time::FrameRate::new(30, 1);
+@@ -1635,6 +1639,21 @@
+     }
+ 
+     #[test]
++    fn paused_request_does_not_adopt_in_flight_host_preview_at_same_tick() {
++        use super::*;
++        let s = filmcraft_engine::Session::default();
++        let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
++        let playing = FrameKey { target: Target::Item(ItemId(1)), frame: 0, size: 500, revision: 1, draft: false, host_preview: true };
++        let cancel = Arc::new(AtomicBool::new(false));
++        server.shared.in_flight.lock().unwrap().push((playing, cancel.clone(), true, 0));
++        let paused = FrameKey { host_preview: false, ..playing };
++        server.request(paused, Tick::ZERO, 0.5, &s.project, 0);
++        server.stop_prefetch();
++        assert!(cancel.load(Ordering::Relaxed), "the paused request must not keep the preview alive");
++        assert_eq!(server.stats().request_misses, 1, "an exact frame needs its own job");
++    }
++
++    #[test]
+     fn source_reads_keep_distinct_times_and_bound_work() {
+         let mut trace = super::SourceReads::default();
+         trace.record(ItemId(1), filmcraft_time::Tick(3));
+@@ -1695,7 +1714,7 @@
+     /// #1673: the recent-frame fallback looks at frames already played, newest revision first.
+     #[test]
+     fn recent_frames_lie_on_the_played_side() {
+-        let key = FrameKey { target: Target::Sequence(ItemId(1)), frame: 10, size: 1000, revision: 5, draft: false };
++        let key = FrameKey { target: Target::Sequence(ItemId(1)), frame: 10, size: 1000, revision: 5, draft: false, host_preview: false };
+         let fwd: Vec<(i64, u64)> = recent_keys(key, 1, 2, 1).map(|k| (k.frame, k.revision)).collect();
+         assert_eq!(fwd, [(10, 5), (10, 4), (9, 5), (9, 4), (8, 5), (8, 4)]);
+         let rev: Vec<(i64, u64)> = recent_keys(key, -1, 2, 1).map(|k| (k.frame, k.revision)).collect();
+@@ -1873,7 +1892,7 @@
+         let s = filmcraft_engine::Session::default();
+         let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 3);
+         let p = Arc::new(filmcraft_project::Project::new("Frames"));
+-        let key = FrameKey { target: Target::Item(ItemId(999)), frame: 0, size: 32, revision: 0, draft: false };
++        let key = FrameKey { target: Target::Item(ItemId(999)), frame: 0, size: 32, revision: 0, draft: false, host_preview: false };
+         server.request(key, filmcraft_time::Tick::ZERO, 0.1, &p, 0);
+         let (shared, project) = (Arc::downgrade(&server.shared), Arc::downgrade(&p));
+         drop(p);
+@@ -1896,7 +1915,7 @@
+         let s = filmcraft_engine::Session::default();
+         let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
+         let job = Job {
+-            key: FrameKey { target: Target::Item(ItemId(999)), frame: 0, size: 32, revision: 0, draft: false },
++            key: FrameKey { target: Target::Item(ItemId(999)), frame: 0, size: 32, revision: 0, draft: false, host_preview: false },
+             queued: web_time::Instant::now(),
+             cancel: Default::default(),
+             prefetch: false,
+@@ -1961,7 +1980,7 @@
+         let p = Arc::new(p);
+         let s = filmcraft_engine::Session::default();
+         let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 2);
+-        let key = |caps| FrameKey { target: Target::SequencePlan(seq, caps), frame: 0, size: 1000, revision: 0, draft: false };
++        let key = |caps| FrameKey { target: Target::SequencePlan(seq, caps), frame: 0, size: 1000, revision: 0, draft: false, host_preview: false };
+         for caps in [DeviceCaps::NONE, DeviceCaps::ALL] {
+             server.request(key(caps), Tick::ZERO, 1.0, &p, 0);
+         }
+--- a/crates/ui-egui/src/panels/effects.rs
++++ b/crates/ui-egui/src/panels/effects.rs
+@@ -321,6 +321,7 @@
+         size: w as u32,
+         revision: 0,
+         draft: false,
++        host_preview: false,
+     };
+     app.texture_for(ctx, &name, key, &rgba)
+ }
+--- a/crates/ui-egui/src/panels/export_mode/preview.rs
++++ b/crates/ui-egui/src/panels/export_mode/preview.rs
+@@ -114,7 +114,7 @@
+     ui.painter().rect_filled(pic, 0.0, Color32::BLACK);
+     if app.ui.export.settings.has_video() {
+         let frame = rate.frame_at(app.session.playhead());
+-        let key = FrameKey { target: Target::Sequence(seq_id), frame, size: 500, revision: app.session.revision, draft: false };
++        let key = FrameKey { target: Target::Sequence(seq_id), frame, size: 500, revision: app.session.revision, draft: false, host_preview: false };
+         let project = app.session.project.clone();
+         if app.playback.playing {
+             app.frames.schedule_playback(key, rate, 0.5, &project, app.playback.speed, app.playback.preroll.is_some());
+@@ -522,7 +522,7 @@
+             app.session.set_playhead(Tick::ZERO);
+             app.playback.playing = playing;
+             let seq = app.session.state.active_sequence.unwrap();
+-            let key = FrameKey { target: Target::Sequence(seq), frame: 0, size: 500, revision: app.session.revision, draft: false };
++            let key = FrameKey { target: Target::Sequence(seq), frame: 0, size: 500, revision: app.session.revision, draft: false, host_preview: false };
+             let ctx = egui::Context::default();
+             app.texture_for(&ctx, "export-preview", key, &crate::frames::Rgba { w: 1, h: 1, px: vec![255, 0, 0, 255] });
+             assert_eq!(app.texture_key("export-preview"), Some(key));
+--- a/crates/ui-egui/src/panels/media_browser.rs
++++ b/crates/ui-egui/src/panels/media_browser.rs
+@@ -752,7 +752,7 @@
+     let frame = rate.frame_at(crate::panels::project::quantize(t));
+     let width = (r.width() as u32).clamp(96, 320);
+     let rev = if proj.item(id).is_some() && id.0 < PREVIEW_BASE { app.item_revision(id) } else { 0 };
+-    let key = FrameKey { target: Target::Item(id), frame, size: width, revision: rev, draft: false };
++    let key = FrameKey { target: Target::Item(id), frame, size: width, revision: rev, draft: false, host_preview: false };
+     let name = format!("mbthumb-{}-{}-{}", id.0, frame, width);
+     let tex = if let Some(img) = app.frames.get(&key) {
+         let tid = app.texture_for(ctx, &name, key, &img);
+--- a/crates/ui-egui/src/panels/monitor.rs
++++ b/crates/ui-egui/src/panels/monitor.rs
+@@ -81,8 +81,10 @@
+     };
+     // Draft decoding (opt-in): only while playing at 1/2 resolution or lower.
+     let draft = crate::frames::draft_playback(playing, scale, app.session.prefs.playback.draft_decode);
+-    let key = FrameKey { target, frame, size: size_key, revision: rev, draft };
+     let project = app.session.project.clone();
++    let coherent = crate::frames::coherent_playback(&project);
++    let host_preview = cfg!(not(target_arch = "wasm32")) && playing && coherent;
++    let key = FrameKey { target, frame, size: size_key, revision: rev, draft, host_preview };
+     let speed = if which == Which::Program { app.playback.speed } else { app.source_playback.clock.speed };
+     // while playing, which way: frames on the other side of the playhead are not due yet
+     let dir = playing.then(|| play_direction(speed));
+@@ -95,7 +97,7 @@
+     } else {
+         app.frames.request(key, rate.tick_of(frame), scale, &project, 0);
+     }
+-    let asked = asked_with_coherent(app, prefix, key, playing, speed, crate::frames::coherent_playback(&project));
++    let asked = asked_with_coherent(app, prefix, key, playing, speed, coherent);
+     let tex_name = if channel {
+         format!("monitor-{prefix}-{display:?}")
+     } else if grid {
+@@ -150,7 +152,7 @@
+             Target::Sequence(s) if mv.transparency_grid => Target::SequenceLive(s),
+             t => t,
+         };
+-        let rkey = FrameKey { target: rtarget, frame: rf, size: size_key, revision: rev, draft: false };
++        let rkey = FrameKey { target: rtarget, frame: rf, size: size_key, revision: rev, draft: false, host_preview: false };
+         app.frames.request(rkey, rate.tick_of(rf), scale, &project, 1);
+         let rpic = fit(ra, display_w, frame_size.1 as f32);
+         if mv.transparency_grid {
+@@ -738,7 +740,7 @@
+         let frame = rate.frame_at(time);
+         // a revision of its own, so this render never replaces what the monitor caches
+         let revision = app.session.revision ^ 0x5eed_d70b_0000_0000 ^ armed.clip.rotate_left(17) ^ armed.effect as u64;
+-        let key = FrameKey { target, frame, size: (EYEDROPPER_SCALE * 1000.0) as u32, revision, draft: false };
++        let key = FrameKey { target, frame, size: (EYEDROPPER_SCALE * 1000.0) as u32, revision, draft: false, host_preview: false };
+         ctx.data_mut(|d| d.insert_temp(pending_id, EyedropperPick { uv, key, time: rate.tick_of(frame), project: std::sync::Arc::new(project) }));
+     }
+     let Some(pick) = ctx.data(|d| d.get_temp::<EyedropperPick>(pending_id)) else { return };
+--- a/crates/ui-egui/src/panels/multicam.rs
++++ b/crates/ui-egui/src/panels/multicam.rs
+@@ -335,7 +335,7 @@
+     let mt = Tick(info["sourceTime"].as_i64().unwrap_or(0));
+     let frame = rate.frame_at(mt);
+     let target = Target::MulticamGrid(src, view.layout.unwrap_or(0) as u8, lay.page as u16);
+-    let key = FrameKey { target, frame, size: (scale * 1000.0) as u32, revision: grid_revision(app, src), draft: false };
++    let key = FrameKey { target, frame, size: (scale * 1000.0) as u32, revision: grid_revision(app, src), draft: false, host_preview: false };
+     let project = app.session.project.clone();
+     if app.playback.playing {
+         app.frames.schedule_playback(key, rate, scale, &project, app.playback.speed, app.playback.preroll.is_some());
+@@ -449,7 +449,8 @@
+     let mut thumbs = Vec::new();
+     for a in 0..d.names.len() {
+         let has_video = q.angle_video_track_index(a).is_some();
+-        let key = FrameKey { target: Target::MulticamAngle(src, a as u32), frame, size: (scale * 1000.0) as u32, revision: rev, draft: false };
++        let key =
++            FrameKey { target: Target::MulticamAngle(src, a as u32), frame, size: (scale * 1000.0) as u32, revision: rev, draft: false, host_preview: false };
+         let tex = if has_video {
+             app.frames.request(key, rate.tick_of(frame), scale, &project, 2);
+             app.frames.get(&key).map(|img| app.texture_for(ctx, &format!("edit-cameras-{}-{a}", src.0), key, &img))
+--- a/crates/ui-egui/src/panels/reference.rs
++++ b/crates/ui-egui/src/panels/reference.rs
+@@ -48,7 +48,14 @@
+             ui.painter().rect_filled(pic, 0.0, t.monitor_bg);
+             let ppp = ctx.pixels_per_point();
+             let scale = crate::panels::monitor::quantize_scale((pic.width() * ppp / w).clamp(1.0 / 32.0, 1.0));
+-            let key = FrameKey { target: Target::Sequence(seq_id), frame, size: (scale * 1000.0) as u32, revision: app.session.revision, draft: false };
++            let key = FrameKey {
++                target: Target::Sequence(seq_id),
++                frame,
++                size: (scale * 1000.0) as u32,
++                revision: app.session.revision,
++                draft: false,
++                host_preview: false,
++            };
+             let project = app.session.project.clone();
+             app.frames.request(key, rate.tick_of(frame), scale, &project, 3);
+             let tex = match app.frames.get(&key) {
+--- a/crates/ui-egui/src/panels/scopes.rs
++++ b/crates/ui-egui/src/panels/scopes.rs
+@@ -109,7 +109,7 @@
+             });
+         }
+     } else {
+-        let fkey = FrameKey { target: Target::Sequence(seq_id), frame, size: 250, revision: rev, draft: false };
++        let fkey = FrameKey { target: Target::Sequence(seq_id), frame, size: 250, revision: rev, draft: false, host_preview: false };
+         let project = app.session.project.clone();
+         app.frames.request(fkey, rate.tick_of(frame), 0.25, &project, prio);
+         if let Some(img) = app.frames.get(&fkey) {
+--- a/crates/ui-egui/src/panels/trim_monitor.rs
++++ b/crates/ui-egui/src/panels/trim_monitor.rs
+@@ -158,7 +158,7 @@
+     let scale = scale.min(app.ui.program.res.scale());
+     let size_key = (scale * 1000.0) as u32;
+     let rev = app.item_revision(item);
+-    let key = FrameKey { target: Target::Item(item), frame, size: size_key, revision: rev, draft: false };
++    let key = FrameKey { target: Target::Item(item), frame, size: size_key, revision: rev, draft: false, host_preview: false };
+     let project = app.session.project.clone();
+     app.frames.request_in_view(key, rate.tick_of(frame), scale, &project, view);
+     let ctx = ui.ctx().clone();
+--- a/crates/ui-egui/tests/it/perf_ui.rs
++++ b/crates/ui-egui/tests/it/perf_ui.rs
+@@ -189,7 +189,7 @@
+     let seq = app.session.state.active_sequence.unwrap();
+     let rate = app.session.active_sequence().unwrap().settings.frame_rate;
+     let frame = rate.frame_at(filmcraft_time::Tick::from_seconds_f64(15.0));
+-    let key = |revision| FrameKey { target: Target::Sequence(seq), frame, size: 1000, revision, draft: false };
++    let key = |revision| FrameKey { target: Target::Sequence(seq), frame, size: 1000, revision, draft: false, host_preview: false };
+     let project = app.session.project.clone();
+     idle();
+     app.frames.request(key(9001), rate.tick_of(frame), 1.0, &project, 0);
+@@ -343,7 +343,7 @@
+     let seq = app.session.state.active_sequence.unwrap();
+     let rate = app.session.active_sequence().unwrap().settings.frame_rate;
+     let frame = rate.frame_at(filmcraft_time::Tick::from_seconds_f64(15.0));
+-    let key = |frame, revision| FrameKey { target: Target::Sequence(seq), frame, size: 1000, revision, draft: false };
++    let key = |frame, revision| FrameKey { target: Target::Sequence(seq), frame, size: 1000, revision, draft: false, host_preview: false };
+     let project = app.session.project.clone();
+     idle();
+     // starting to play from the frame before it (preroll: every frame, none skipped as too
+--- a/docs/all-dings-addons.md
++++ b/docs/all-dings-addons.md
+@@ -128,6 +128,20 @@
+ Bad times, lengths and descriptions
+ fail before pixel allocation. Preview, thumbnails and export use the existing
+ native media interface and caches.
++
++A host may advertise `"preview":true` alongside `"info"` in the description
++of an individual source. During native Program or Source monitor playback,
++including startup, FilmCraft can then request
++`{"token":"…","source":"…","method":"preview","time":"<ticks>","width":<pixels>}`.
++The minimum width is the source width times the requested scale, rounded up.
++The host replies with `{"ok":true,"time":"<same ticks>","width":W,"height":H,"bytes":W*H*4}`
++and straight RGBA8 pixels. The returned width must be at least the requested
++width. Neither dimension may exceed the original. The height may differ from
++the proportional height by up to one pixel. Full width requires full height.
++The logical source size stays unchanged. Full-width requests, paused frames,
++stepping, thumbnails, exports and sources without this capability use `frame`.
++Playback pictures have separate cache keys even at identical times and scales.
++
+ `{"token":"…","source":"…","method":"sound","first":<sample>,"count":<samples>}`
+ returns `{"ok":true,"first":<same>,"count":<same>,"bytes":<count*channels*2>}`
+ and then exactly that many bytes: signed 16-bit little-endian interleaved samples

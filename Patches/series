@@ -7,3 +7,4 @@
 0008-Provide-host-sources-of-sound-alone.patch
 0009-Provide-native-host-sources-of-sound-alone.patch
 0010-Take-codecs-without-threads-in-the-web-build.patch
+0011-Request-scaled-host-pictures-during-playback.patch
