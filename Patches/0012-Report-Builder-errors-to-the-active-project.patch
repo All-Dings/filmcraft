@@ -1,0 +1,77 @@
+Subject: Report Builder Errors to the active Project
+
+Check the Path in the UI Thread before showing the Error. A Save As
+or a Project Change can happen while the Builder checks a saved Edit.
+
+--- a/crates/ui-egui/src/control.rs
++++ b/crates/ui-egui/src/control.rs
+@@ -7,6 +7,7 @@
+ //! - `engine.execute {command, params}` / `ui.menu.invoke {id}`: run any engine or UI command
+ //! - `engine.commands`: list engine commands; `ui.menu.list`: menu tree with enablement
+ //! - `ui.inspect`: UI state + every registered widget (`elements`: id, label, rect)
++//! - `ui.projectError {path, message}`: show a Builder error only if the absolute project path still matches
+ //! - `ui.elements {prefix?}`: registered widgets (optionally filtered by id prefix)
+ //! - `ui.set {tool?, workspace?, mode?, theme?, focused?, playbackRes?, timeline?:{pps,scroll}}`
+ //! - `ui.panel.show {panel}` / `ui.panel.close {panel}`
+@@ -522,6 +523,20 @@
+         },
+         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_items_with_focus(app, ctx)).unwrap_or_default()),
+         "ui.inspect" => ok(inspect(app, ctx)),
++        "ui.projectError" => {
++            let Some(path) = s("path").filter(|p| std::path::Path::new(p).is_absolute()) else {
++                return err("expected an absolute project `path`");
++            };
++            let Some(message) = s("message").filter(|m| m.chars().count() <= 512 && !m.trim().is_empty()) else {
++                return err("expected a non-blank `message` of at most 512 characters");
++            };
++            // Save As or Open may have changed the active project while the Builder checked the saved file.
++            if app.session.path.as_deref() != Some(path) {
++                return ok(json!(false));
++            }
++            app.session.error_toast("Builder", message);
++            ok(json!(true))
++        }
+         "ui.docking" => {
+             let hits = crate::dock_ui::hit_rects(ctx);
+             ok(json!({"layout": app.ui.dock, "focused": app.ui.focused, "maximized": app.ui.keys.maximized, "hitRects": hits}))
+@@ -855,6 +870,40 @@
+         assert_eq!(app.synthetic, before, "rejection must not queue partial input or change existing input");
+     }
+ 
++    #[test]
++    fn project_error_follows_the_active_path_without_editing_the_project() {
++        let mut a = app();
++        let revision = a.session.revision;
++        let dir = std::env::temp_dir();
++        let message = "ü".repeat(512);
++        let path = dir.join("cut.fcproj");
++        let params = json!({"path": path, "message": message});
++        a.session.path = Some(path.display().to_string());
++        let Outcome::Done(shown) = request(&mut a, "ui.projectError", params.clone()) else { panic!() };
++        assert_eq!(shown["result"], true);
++        assert!(matches!(a.session.drain_events().as_slice(), [filmcraft_engine::Event::Toast { message: m, error: true }] if m == &message));
++        a.session.path = Some(dir.join("other.fcproj").display().to_string());
++        let Outcome::Done(stale) = request(&mut a, "ui.projectError", params) else { panic!() };
++        assert_eq!(stale["result"], false);
++        assert!(a.session.drain_events().is_empty());
++        let log = a.session.execute("events.list", json!({"level": "error"})).unwrap();
++        assert_eq!(log["counts"]["error"], 1);
++        assert_eq!(log["entries"][0]["source"], "Builder");
++        assert_eq!(a.session.revision, revision);
++    }
++
++    #[test]
++    fn project_error_rejects_invalid_paths_and_messages() {
++        let mut a = app();
++        let path = std::env::temp_dir().join("cut.fcproj");
++        a.session.path = Some(path.display().to_string());
++        assert_rejected(&mut a, "ui.projectError", json!({"path": "cut.fcproj", "message": "Conflict"}), "path");
++        for message in [json!(null), json!("  "), json!("ü".repeat(513))] {
++            assert_rejected(&mut a, "ui.projectError", json!({"path": path, "message": message}), "message");
++        }
++        assert!(a.session.drain_events().is_empty());
++    }
++
+     /// Check the first rejected click count without allocating an enormous event queue.
+     #[test]
+     fn click_count_above_limit_is_rejected() {

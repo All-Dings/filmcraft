@@ -1,0 +1,185 @@
+Subject: Close only the unchanged Builder Project
+
+Recheck the active Path, pending Edits and the File Stamp in the UI
+Thread when the Builder disconnects. Use the regular Close Project
+Command without discarding unsaved Changes. Leave the App open.
+
+--- a/crates/ui-egui/src/control.rs
++++ b/crates/ui-egui/src/control.rs
+@@ -8,6 +8,7 @@
+ //! - `engine.commands`: list engine commands; `ui.menu.list`: menu tree with enablement
+ //! - `ui.inspect`: UI state + every registered widget (`elements`: id, label, rect)
+ //! - `ui.projectError {path, message}`: show a Builder error only if the absolute project path still matches
++//! - `ui.closeProjectIfClean {path, stamp, expiresAtMs}`: close the idle, unchanged Builder project before the deadline
+ //! - `ui.elements {prefix?}`: registered widgets (optionally filtered by id prefix)
+ //! - `ui.set {tool?, workspace?, mode?, theme?, focused?, playbackRes?, timeline?:{pps,scroll}}`
+ //! - `ui.panel.show {panel}` / `ui.panel.close {panel}`
+@@ -495,6 +496,81 @@
+     }
+ }
+ 
++/// Match the launcher's lstat stamp. Decimal strings preserve inode numbers and nanoseconds across JSON transports.
++#[cfg(unix)]
++fn project_stamp(path: &str) -> Option<Value> {
++    use std::os::unix::fs::MetadataExt;
++    let m = std::fs::symlink_metadata(path).ok()?;
++    if !m.is_file() || m.nlink() != 1 {
++        return None;
++    }
++    let ns = |s: i64, n: i64| (i128::from(s) * 1_000_000_000 + i128::from(n)).to_string();
++    Some(json!([
++        m.dev().to_string(),
++        m.ino().to_string(),
++        m.nlink().to_string(),
++        m.size().to_string(),
++        ns(m.mtime(), m.mtime_nsec()),
++        ns(m.ctime(), m.ctime_nsec())
++    ]))
++}
++
++#[cfg(unix)]
++fn unix_millis() -> Option<u64> {
++    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
++    u64::try_from(elapsed.as_millis()).ok()
++}
++
++/// Run all checks and the regular, non-forced close in one UI pass. A pending edit may not yet have bumped the revision.
++#[cfg(unix)]
++fn close_project_if_clean(app: &mut FilmcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
++    let refuse = |reason: &str| ok(json!({"closed": false, "reason": reason}));
++    let Some(path) = p.get("path").and_then(Value::as_str).filter(|path| std::path::Path::new(path).is_absolute()) else {
++        return err("expected an absolute project `path`");
++    };
++    let s = &app.session;
++    if s.path.as_deref() != Some(path) {
++        return refuse("other");
++    }
++    if s.is_dirty() {
++        return refuse("dirty");
++    }
++    if app.ime_modal_blocks_input()
++        || app.overwrite_prompt_path().is_some()
++        || app.ui.clip_dialog.is_some()
++        || app.ui.extras.dialog.is_some()
++        || app.ui.gfx_edit.is_some()
++        || crate::framework::keyboard_taken(ctx)
++        || ctx.input(|i| i.pointer.any_down())
++        || !app.synthetic.is_empty()
++        || app.playback.playing
++        || app.source_playback.clock.playing
++        || s.voiceover.recording()
++        || s.trim_play.active()
++        || s.mixrec.active()
++        || s.mcrec.active()
++        || !s.media_jobs.is_empty()
++        || !s.mask_jobs.is_empty()
++        || !s.scene_jobs.is_empty()
++        || s.jobs.iter().any(|j| !j.progress.finished.load(std::sync::atomic::Ordering::Relaxed))
++    {
++        return refuse("busy");
++    }
++    let Some(stamp) = project_stamp(path) else { return refuse("changed") };
++    if stamp != p["stamp"] {
++        return refuse("changed");
++    }
++    // The launcher grants 1.5 s. A queued request must expire before the launcher offers another choice.
++    let remaining = p["expiresAtMs"].as_u64().and_then(|expires| expires.checked_sub(unix_millis()?));
++    if !matches!(remaining, Some(1..=1_500)) {
++        return refuse("busy");
++    }
++    match app.session.execute("file.closeProject", json!({})) {
++        Ok(result) => ok(result),
++        Err(_) => refuse("unavailable"),
++    }
++}
++
+ /// Execute one control request. Synthetic input is capped by `MAX_SYNTHETIC_EVENTS` before queueing, screenshot crops stay symbolic until capture, and
+ /// `gfxEdit` layer identity is resolved from the document.
+ pub fn handle(app: &mut FilmcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+@@ -523,6 +599,10 @@
+         },
+         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_items_with_focus(app, ctx)).unwrap_or_default()),
+         "ui.inspect" => ok(inspect(app, ctx)),
++        #[cfg(unix)]
++        "ui.closeProjectIfClean" => close_project_if_clean(app, ctx, p),
++        #[cfg(not(unix))]
++        "ui.closeProjectIfClean" => ok(json!({"closed": false, "reason": "unavailable"})),
+         "ui.projectError" => {
+             let Some(path) = s("path").filter(|p| std::path::Path::new(p).is_absolute()) else {
+                 return err("expected an absolute project `path`");
+@@ -870,6 +950,75 @@
+         assert_eq!(app.synthetic, before, "rejection must not queue partial input or change existing input");
+     }
+ 
++    #[cfg(unix)]
++    fn try_close(a: &mut FilmcraftApp, params: &Value) -> Value {
++        let Outcome::Done(reply) = request(a, "ui.closeProjectIfClean", params.clone()) else { panic!() };
++        assert_eq!(reply["ok"], true, "{reply}");
++        reply["result"].clone()
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn close_project_requires_a_fresh_bounded_deadline() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("cut.fcproj").display().to_string();
++        let mut a = app();
++        a.session.execute("file.saveAs", json!({"path": path})).unwrap();
++        let mut params = json!({"path": path, "stamp": project_stamp(&path).unwrap()});
++        let busy = json!({"closed": false, "reason": "busy"});
++        assert_eq!(try_close(&mut a, &params), busy);
++        let now = unix_millis().unwrap();
++        for expires in [json!(now - 1), json!(now + 60_000), json!(0), json!(-1), json!((now + 1_500).to_string())] {
++            params["expiresAtMs"] = expires;
++            assert_eq!(try_close(&mut a, &params), busy);
++        }
++        assert_eq!(a.session.path, Some(path));
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn close_project_preserves_another_busy_or_dirty_project() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("cut.fcproj").display().to_string();
++        let mut a = app();
++        a.session.execute("file.saveAs", json!({"path": path})).unwrap();
++        let params = json!({"path": path, "stamp": project_stamp(&path).unwrap(), "expiresAtMs": unix_millis().unwrap() + 1_500, "force": true});
++        let original = a.session.project_instance.clone();
++        let mut other = params.clone();
++        other["path"] = json!(dir.path().join("other.fcproj"));
++        assert_eq!(try_close(&mut a, &other), json!({"closed": false, "reason": "other"}));
++        a.playback.playing = true;
++        assert_eq!(try_close(&mut a, &params), json!({"closed": false, "reason": "busy"}));
++        a.playback.playing = false;
++        a.session.revision += 1;
++        assert_eq!(try_close(&mut a, &params), json!({"closed": false, "reason": "dirty"}));
++        assert!(a.session.is_dirty());
++        assert!(std::sync::Arc::ptr_eq(&a.session.project_instance, &original));
++        assert_eq!(a.session.path, Some(path));
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn close_project_rechecks_an_atomic_replacement_and_leaves_the_file_intact() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("cut.fcproj").display().to_string();
++        let mut a = app();
++        a.session.execute("file.saveAs", json!({"path": path})).unwrap();
++        let bytes = std::fs::read(&path).unwrap();
++        let mut params = json!({"path": path, "stamp": project_stamp(&path).unwrap()});
++        let copy = dir.path().join("copy.fcproj");
++        std::fs::write(&copy, &bytes).unwrap();
++        std::fs::rename(copy, &path).unwrap();
++        params["expiresAtMs"] = json!(unix_millis().unwrap() + 1_500);
++        assert_eq!(try_close(&mut a, &params), json!({"closed": false, "reason": "changed"}));
++        assert_eq!(a.session.path.as_ref(), Some(&path));
++        params["stamp"] = project_stamp(&path).unwrap();
++        params["expiresAtMs"] = json!(unix_millis().unwrap() + 1_500);
++        assert_eq!(try_close(&mut a, &params), json!({"closed": true}));
++        assert!(a.session.path.is_none() && !a.session.is_dirty());
++        assert_eq!(std::fs::read(&path).unwrap(), bytes);
++    }
++
+     #[test]
+     fn project_error_follows_the_active_path_without_editing_the_project() {
+         let mut a = app();
